@@ -341,9 +341,18 @@ func (ms *MomentumStore) getMomentumBeforeTimeByStore(tUnix uint64, maxHeight ui
 func (ms *MomentumStore) GetAccountStore(addr types.Address) *AccountStore {
 	pref := AccountStorePrefix(addr)
 	if ms.overlay != nil {
-		return NewAccountStorePrefixedOverlay(addr, ms.overlay, pref[:])
+		as := NewAccountStorePrefixedOverlay(addr, ms.overlay, pref[:])
+		if ms.witnessMem == nil {
+			ms.witnessMem = nom.NewWitnessMemStore(ms.WitnessReader())
+		}
+		as.setSharedWitnessMem(ms.witnessMem)
+		return as
 	}
-	return NewAccountStoreReader(addr, ms.reader, ms.hot, pref[:])
+	as := NewAccountStoreReader(addr, ms.reader, ms.hot, pref[:])
+	if as.witnesses == nil {
+		as.SetWitnessReader(ms.WitnessReader())
+	}
+	return as
 }
 
 // GetAccountMailbox returns an AccountMailbox scoped to [0x04] || addr[20].

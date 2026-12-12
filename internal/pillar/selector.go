@@ -871,6 +871,7 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 	}
 	var perAccountOverlays map[types.Address]*storage.FlatOverlay
+	var selV2WitnessPtrs []*nom.AccountBlock
 	defer func() {
 		for _, ov := range perAccountOverlays {
 			storage.ReleaseOverlay(ov)
@@ -919,7 +920,11 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 		blockVctx := baseCtx
 		if acctOv, exists := perAccountOverlays[blk.Address]; exists {
-			blockVctx = baseCtx.WithMomentumStore(parentStore.WithAccountOverlay(blk.Address, acctOv))
+			ovMS := parentStore.WithAccountOverlay(blk.Address, acctOv)
+			if len(selV2WitnessPtrs) > 0 {
+				ovMS.SetWitnessReader(nom.NewBlockPointerWitnessReader(selV2WitnessPtrs, parentStore.WitnessReader()))
+			}
+			blockVctx = baseCtx.WithMomentumStore(ovMS)
 		}
 		tx, err := sup.ApplyBlock(blockVctx, blk, applyOpts)
 		if err != nil {
@@ -946,6 +951,9 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 			}
 			if err := chain.NewAccountStoreOverlay(blk.Address, acctOv).SetFrontier(tx.Block); err != nil {
 				return err
+			}
+			if tx.Block != nil && (tx.Block.Version >= 2 || len(tx.Block.DescendantBlocks) > 0) {
+				selV2WitnessPtrs = append(selV2WitnessPtrs, tx.Block)
 			}
 		}
 		return nil

@@ -36,6 +36,8 @@ var accountBlockJSONFields = []string{
 	"changesHash",          // 19
 	"publicKey",            // 20
 	"signature",            // 21
+	"proofWitness",         // 22
+	"equiXSolution",        // 23
 }
 
 func appendJSONBytesRequired(dst []byte, b []byte) []byte {
@@ -142,6 +144,12 @@ func (ab *AccountBlock) MarshalJSON() ([]byte, error) {
 		out = appendJSONBytesNullable(out, b.PublicKey)
 		out = append(out, `,"signature":`...)
 		out = appendJSONBytesNullable(out, b.Signature)
+		if b.Version >= 2 || len(b.ProofWitness) > 0 || len(b.EquiXSolution) > 0 {
+			out = append(out, `,"proofWitness":`...)
+			out = appendJSONBytesNullable(out, b.ProofWitness)
+			out = append(out, `,"equiXSolution":`...)
+			out = appendJSONBytesNullable(out, b.EquiXSolution)
+		}
 		out = append(out, '}')
 
 		stack = stack[:topIdx]
@@ -215,10 +223,12 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 	}
 
 	type unmarshalFrame struct {
-		blk      *AccountBlock
-		inArray  bool
-		depth    int
-		hasNonce bool
+		blk              *AccountBlock
+		inArray          bool
+		depth            int
+		hasNonce         bool
+		rawProofWitness  []byte
+		rawEquiXSolution []byte
 	}
 
 	*ab = AccountBlock{}
@@ -270,6 +280,22 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 		if !ok {
 			if !stack[topIdx].hasNonce {
 				return ErrInvalidNonceHex
+			}
+			if f.blk.Version >= 2 {
+				if stack[topIdx].rawProofWitness != nil {
+					b, err := decodeJSONBase64Nullable(stack[topIdx].rawProofWitness)
+					if err != nil {
+						return err
+					}
+					f.blk.ProofWitness = b
+				}
+				if stack[topIdx].rawEquiXSolution != nil {
+					b, err := decodeJSONBase64Nullable(stack[topIdx].rawEquiXSolution)
+					if err != nil {
+						return err
+					}
+					f.blk.EquiXSolution = b
+				}
 			}
 			stack = stack[:topIdx]
 			continue
@@ -440,6 +466,10 @@ func (ab *AccountBlock) UnmarshalJSON(data []byte) error {
 				return err
 			}
 			f.blk.Signature = b
+		case 22:
+			stack[topIdx].rawProofWitness = append([]byte(nil), raw...)
+		case 23:
+			stack[topIdx].rawEquiXSolution = append([]byte(nil), raw...)
 		}
 	}
 

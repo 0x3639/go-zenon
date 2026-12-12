@@ -28,9 +28,13 @@ func rlpUint256Size(v common.Uint256) uint64 {
 	return 1 + uint64((bl+7)/8)
 }
 
-// EncodeRLP encodes ab into Zenon's canonical 22-element RLP list in O(N)
-// linear time using 2-pass sizing + single-buffer iterative streaming up to
-// MaxDescendantDepth (10,000) (spec/03 §3.2).
+// EncodeRLP encodes ab into Zenon's canonical RLP list with strict versioned
+// arity (spec/03 §3.2, ZNN-IMP-PQ-V1 §4.3.1, F-07):
+//   - Version < 2: exact 22-element RLP list
+//   - Version >= 2: exact 24-element RLP list (ProofWitness, EquiXSolution; 0x80 when empty)
+//
+// Runs in O(N) linear time using 2-pass sizing + single-buffer iterative
+// streaming up to MaxDescendantDepth (10,000).
 func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 	nodes, err := flattenAccountBlockBFS(ab)
 	if err != nil {
@@ -44,6 +48,9 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 	for i := len(nodes) - 1; i >= 0; i-- {
 		node := nodes[i]
 		b := node.blk
+		if b.Version < 2 && (len(b.ProofWitness) > 0 || len(b.EquiXSolution) > 0) {
+			return nil, ErrInvalidAccountBlockRLP
+		}
 		var dLen uint64
 		for c := 0; c < node.numChild; c++ {
 			dLen += encodedLen[node.firstChild+c]
@@ -67,6 +74,10 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 		p += rlpUint64Size(b.TotalPlasma)
 		p += uint64(rlp.BytesSize(b.PublicKey))
 		p += uint64(rlp.BytesSize(b.Signature))
+		if b.Version >= 2 {
+			p += uint64(rlp.BytesSize(b.ProofWitness))
+			p += uint64(rlp.BytesSize(b.EquiXSolution))
+		}
 
 		payloadLen[i] = p
 		encodedLen[i] = rlp.ListSize(p)
@@ -119,6 +130,10 @@ func (ab *AccountBlock) EncodeRLP() ([]byte, error) {
 		out = rlp.AppendBytes(out, b.ChangesHash[:])
 		out = rlp.AppendBytes(out, b.PublicKey)
 		out = rlp.AppendBytes(out, b.Signature)
+		if b.Version >= 2 {
+			out = rlp.AppendBytes(out, b.ProofWitness)
+			out = rlp.AppendBytes(out, b.EquiXSolution)
+		}
 		stack = stack[:topIdx]
 	}
 
@@ -291,6 +306,23 @@ func decodeAccountBlockRLPStream(b []byte) (*AccountBlock, []byte, error) {
 			return nil, nil, err
 		}
 		blk.Signature = cloneRLPBytes(raw)
+		if blk.Version >= 2 {
+			// Strict 24-element RLP arity for Version >= 2 (F-07).
+			if len(rem) == 0 {
+				return nil, nil, ErrInvalidAccountBlockRLP
+			}
+			if raw, rem, err = rlp.SplitString(rem); err != nil {
+				return nil, nil, err
+			}
+			blk.ProofWitness = cloneRLPBytes(raw)
+			if len(rem) == 0 {
+				return nil, nil, ErrInvalidAccountBlockRLP
+			}
+			if raw, rem, err = rlp.SplitString(rem); err != nil {
+				return nil, nil, err
+			}
+			blk.EquiXSolution = cloneRLPBytes(raw)
+		}
 		if len(rem) != 0 {
 			return nil, nil, ErrInvalidAccountBlockRLP
 		}

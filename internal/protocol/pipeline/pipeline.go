@@ -1574,14 +1574,15 @@ func (p *Pipeline) executeCoalescedChunk(
 		// shadow SporkIndex at the current committed frontier. Whenever a spork
 		// boundary is hit mid-chunk, we flush immediately and reopen a fresh stage.
 		var (
-			bc             *storage.BatchCommitter
-			baseView       *storage.FrontierView
-			stagingOv      *storage.FlatOverlay
-			stagedHist     *stagedHistory
-			stagedSporkIdx *chain.SporkIndex
-			staged         []stagedMomentumCommit
-			baseHeight     uint64
-			useReadAhead   = readAhead
+			bc              *storage.BatchCommitter
+			baseView        *storage.FrontierView
+			stagingOv       *storage.FlatOverlay
+			stagedHist      *stagedHistory
+			stagedSporkIdx  *chain.SporkIndex
+			stagedWitnesses *nom.WitnessMemStore
+			staged          []stagedMomentumCommit
+			baseHeight      uint64
+			useReadAhead    = readAhead
 		)
 
 		const maxChunkMemoStores = 64
@@ -1606,6 +1607,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			stagingOv = nil
 			stagedHist = nil
 			stagedSporkIdx = nil
+			stagedWitnesses = nil
 			staged = nil
 		}
 		defer closeStage()
@@ -1640,6 +1642,7 @@ func (p *Pipeline) executeCoalescedChunk(
 				stagingOv.SetHotEpochCheck(p.nomStore.HotEpochCheck(baseView))
 			}
 			stagedHist = newStagedHistory(baseReader)
+			stagedWitnesses = nom.NewWitnessMemStore(nom.NewSidecarGetterWitnessReader(baseView))
 
 			mpSpork := p.mp.SporkIndex()
 			if mpSpork != nil && mpSpork.Height() == baseView.Height && mpSpork.Identifier().Hash == baseView.Hash {
@@ -1781,6 +1784,7 @@ func (p *Pipeline) executeCoalescedChunk(
 				if cc != nil {
 					ms.SetChainCache(cc)
 				}
+				ms.SetWitnessReader(stagedWitnesses)
 				ms.SetStoreLoader(storeLoader)
 				return ms, func() {}, nil
 			}
@@ -1793,6 +1797,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			if cc != nil {
 				ms.SetChainCache(cc)
 			}
+			ms.SetWitnessReader(stagedWitnesses)
 			ms.SetStoreLoader(storeLoader)
 			return ms, func() {}, nil
 		}
@@ -1820,6 +1825,7 @@ func (p *Pipeline) executeCoalescedChunk(
 			if cc != nil {
 				parentMS.SetChainCache(cc)
 			}
+			parentMS.SetWitnessReader(stagedWitnesses)
 			parentMS.SetStoreLoader(storeLoader)
 			applyOpts := supervisor.ApplyMomentumOptions{
 				NowUnix:      nowUnix,
@@ -1853,6 +1859,9 @@ func (p *Pipeline) executeCoalescedChunk(
 			}
 
 			if err := bc.StageOwned(m.Height, m.Hash, fullPatch); err != nil {
+				return handleChunkErr(i, err)
+			}
+			if err := stagedWitnesses.StageBlocks(tx.Detailed.AccountBlocks); err != nil {
 				return handleChunkErr(i, err)
 			}
 			applyPatchToOverlay(stagingOv, fullPatch)

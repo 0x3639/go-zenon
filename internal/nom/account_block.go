@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/crypto"
@@ -26,10 +27,13 @@ const (
 
 // AccountBlock codec sentinel errors.
 var (
-	ErrNilAccountBlock        = errors.New("nom: nil account block")
-	ErrMaxDescendantDepth     = errors.New("nom: descendant block depth exceeds 10000")
-	ErrInvalidAccountBlock    = errors.New("nom: invalid account block encoding")
-	ErrInvalidAccountBlockRLP = errors.New("nom: invalid account block RLP list")
+	ErrNilAccountBlock                = errors.New("nom: nil account block")
+	ErrMaxDescendantDepth             = errors.New("nom: descendant block depth exceeds 10000")
+	ErrInvalidAccountBlock            = errors.New("nom: invalid account block encoding")
+	ErrInvalidAccountBlockRLP         = errors.New("nom: invalid account block RLP list")
+	ErrInvalidAccountBlockWitnessCaps = errors.New("nom: account block witness violates protocol bounds")
+	ErrCorruptWitnessSidecar          = errors.New("nom: corrupt or mismatched [0x11] witness sidecar")
+	ErrMissingWitnessSidecar          = errors.New("nom: missing [0x11] witness sidecar for stripped v2 account block")
 )
 
 // AccountBlock represents a transaction on an account chain.
@@ -56,6 +60,13 @@ type AccountBlock struct {
 	ChangesHash          types.Hash
 	PublicKey            []byte
 	Signature            []byte
+	ProofWitness         []byte
+	EquiXSolution        []byte
+
+	// StoredWitnessCommitment holds Proto tag 26 when decoded from a stripped
+	// [0x02] storage record before (or after) [0x11] witness rehydration.
+	StoredWitnessCommitment    types.Hash
+	HasStoredWitnessCommitment bool
 }
 
 // IsSendBlockType reports whether blockType is UserSend (2) or ContractSend (4).
@@ -159,6 +170,48 @@ func (ab *AccountBlock) ComputeHash() types.Hash {
 	return types.Hash(s.CloneSum())
 }
 
+// WitnessCommitment computes the canonical length-framed FIPS-202 SHA3-256
+// digest over ab's 4 uncommitted witness slices (ZNN-SPEC-PHASE1-v4 §3.2, C03):
+//
+//	SHA3-256(LP(PublicKey) || LP(Signature) || LP(ProofWitness) || LP(EquiXSolution))
+//
+// where LP(x) = be_u32(len(x)) || x. Executes on the stack with 0 heap allocs.
+func (ab *AccountBlock) WitnessCommitment() types.Hash {
+	if ab == nil {
+		return types.ZeroHash
+	}
+	var s crypto.KeccakSponge
+	var lp [4]byte
+	writeLP := func(b []byte) {
+		n := uint64(len(b))
+		if n > math.MaxUint32 {
+			n = math.MaxUint32
+		}
+		binary.BigEndian.PutUint32(lp[:], uint32(n))
+		_, _ = s.Write(lp[:])
+		_, _ = s.Write(b)
+	}
+	writeLP(ab.PublicKey)
+	writeLP(ab.Signature)
+	writeLP(ab.ProofWitness)
+	writeLP(ab.EquiXSolution)
+	return types.Hash(s.CloneSum())
+}
+
+func (ab *AccountBlock) effectiveStorageWitnessCommitment() types.Hash {
+	if ab == nil {
+		return types.ZeroHash
+	}
+	if ab.HasStoredWitnessCommitment &&
+		len(ab.PublicKey) == 0 &&
+		len(ab.Signature) == 0 &&
+		len(ab.ProofWitness) == 0 &&
+		len(ab.EquiXSolution) == 0 {
+		return ab.StoredWitnessCommitment
+	}
+	return ab.WitnessCommitment()
+}
+
 func cloneBytesPreserveNil(b []byte) []byte {
 	if b == nil {
 		return nil
@@ -191,6 +244,8 @@ func (ab *AccountBlock) Copy() *AccountBlock {
 		c.Data = cloneBytesPreserveNil(src.Data)
 		c.PublicKey = cloneBytesPreserveNil(src.PublicKey)
 		c.Signature = cloneBytesPreserveNil(src.Signature)
+		c.ProofWitness = cloneBytesPreserveNil(src.ProofWitness)
+		c.EquiXSolution = cloneBytesPreserveNil(src.EquiXSolution)
 		if src.DescendantBlocks != nil {
 			c.DescendantBlocks = make([]*AccountBlock, len(src.DescendantBlocks))
 		} else {
@@ -257,6 +312,8 @@ func (ab *AccountBlock) EqualBytes(other *AccountBlock) bool {
 			a.ChangesHash != b.ChangesHash ||
 			!bytes.Equal(a.PublicKey, b.PublicKey) ||
 			!bytes.Equal(a.Signature, b.Signature) ||
+			!bytes.Equal(a.ProofWitness, b.ProofWitness) ||
+			!bytes.Equal(a.EquiXSolution, b.EquiXSolution) ||
 			len(a.DescendantBlocks) != len(b.DescendantBlocks) {
 			return false
 		}

@@ -31,6 +31,7 @@ type BatchCommitter struct {
 	curHeight     uint64
 	curHash       types.Hash
 	staged        map[string]OverlayEntry
+	sidecars      map[string][]byte
 	heights       []stagedHeight
 	lookupScratch []byte
 	done          bool
@@ -270,6 +271,29 @@ func (bc *BatchCommitter) stageInternal(height uint64, hash types.Hash, patch *P
 	return nil
 }
 
+// StageSidecars stages [PrefixWitnessSidecar] || entry.RelKey -> entry.Value
+// records to be written atomically inside Commit()'s coalesced KVBatch.
+func (bc *BatchCommitter) StageSidecars(entries []SidecarEntry) error {
+	if bc == nil || bc.done {
+		return ErrClosed
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	for i := range entries {
+		if len(entries[i].RelKey) == 0 {
+			return ErrInvalidSidecarKey
+		}
+	}
+	if bc.sidecars == nil {
+		bc.sidecars = make(map[string][]byte, len(entries))
+	}
+	for i := range entries {
+		bc.sidecars[string(entries[i].RelKey)] = cloneBytes(entries[i].Value)
+	}
+	return nil
+}
+
 // Commit writes all staged frontier mutations, per-height forward/rollback
 // patches, and metadata in one coalesced KVBatch, updates HotStateCache, and
 // publishes the final FrontierView atomically. Always releases the base view.
@@ -316,6 +340,21 @@ func (bc *BatchCommitter) Commit() error {
 
 	batch := s.engine.NewBatch()
 	defer batch.Close()
+
+	if len(bc.sidecars) > 0 {
+		scKeys := make([]string, 0, len(bc.sidecars))
+		for k := range bc.sidecars {
+			scKeys = append(scKeys, k)
+		}
+		slices.Sort(scKeys)
+		for _, k := range scKeys {
+			physKey := append(s.writeKeyBuf[:0], PrefixWitnessSidecar)
+			physKey = append(physKey, k...)
+			if err := batch.Set(physKey, bc.sidecars[k]); err != nil {
+				return err
+			}
+		}
+	}
 
 	if err := s.applyFrontierPatch(batch, coalescedPatch); err != nil {
 		return err
@@ -375,5 +414,7 @@ func (bc *BatchCommitter) Abort() {
 	}
 	clear(bc.staged)
 	bc.staged = nil
+	clear(bc.sidecars)
+	bc.sidecars = nil
 	bc.heights = nil
 }
