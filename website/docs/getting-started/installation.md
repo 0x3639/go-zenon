@@ -1,17 +1,17 @@
 ---
 id: installation
 title: Installation
-description: Build znnd, libznn C-ABI shared library, devnet-keygen, genesishash, plasma-setvars, and mixed-testnet-fuzzer from source with Go 1.26+, or download pre-built release binaries.
+description: Build znnd, libznn C-ABI shared library, devnet-keygen, genesishash, plasma-setvars, and mixed-testnet-fuzzer from source with Go 1.27+, or download pre-built release binaries.
 sidebar_position: 1
 ---
 
 # Installation
 
-`go-zenon-v1` builds cleanly from source with **Go 1.26.0+** and ships cross-platform release binaries via GitHub Releases.
+`go-zenon-v1` builds cleanly from source with **Go 1.27.0+** and ships cross-platform release binaries via GitHub Releases.
 
 ## Prerequisites
 
-- **Go `1.26.0` or newer** (`go version`). If yours is older than the `toolchain` line in `go.mod`, the `go` command downloads that release, which our own builds use.
+- **Go `1.27.0` or newer** (`go version`). If yours is older than the `toolchain` line in `go.mod`, the `go` command downloads that release, which our own builds use.
 - **C compiler (`gcc` / `clang`)** — only required if building the `libznn` C-ABI shared library (`-buildmode=c-shared`) or running `-race` tests. The primary `znnd` validator binary builds with **`CGO_ENABLED=0`** (100% pure Go).
 
 ## Build from Source

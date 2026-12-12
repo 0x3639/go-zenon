@@ -4,7 +4,7 @@
 [![Bend laws](https://github.com/zenon-network/go-zenon/actions/workflows/bend.yml/badge.svg?branch=main)](https://github.com/zenon-network/go-zenon/actions/workflows/bend.yml?query=branch%3Amain)
 [![Docs](https://github.com/zenon-network/go-zenon/actions/workflows/docs.yml/badge.svg?branch=main)](https://github.com/zenon-network/go-zenon/actions/workflows/docs.yml?query=branch%3Amain)
 
-A clean-room, ground-up modern Go (`Go 1.26+`) full-node and Pillar validator implementation of the **Zenon Network of Momentum (`Alphanet`, `chainId = 1`)** — engineered for multi-core sync throughput, minimal dependencies, crash-safe Pebble v2 storage, Bend 2.0.40 + Lean 4.34.0 formal verification, and byte-for-byte consensus parity with [the original `go-zenon`](https://github.com/zenon-network/go-zenon/tree/dev-0.0.x) and [`0x3639/zenon-rs`](https://github.com/0x3639/zenon-rs).
+A clean-room, ground-up modern Go (`Go 1.27+`) full-node and Pillar validator implementation of the **Zenon Network of Momentum (`Alphanet`, `chainId = 1`)** — engineered for multi-core sync throughput, minimal dependencies, crash-safe Pebble v2 storage, Bend 2.0.40 + Lean 4.34.0 formal verification, and byte-for-byte consensus parity with [the original `go-zenon`](https://github.com/zenon-network/go-zenon/tree/dev-0.0.x) and [`0x3639/zenon-rs`](https://github.com/0x3639/zenon-rs).
 
 > **Release Candidate Status:** `go-zenon-v1` is a release candidate (`v1.0.0-rc1`). It has synced live Zenon Alphanet end-to-end (`14.77M+` momentums), passed 3-way local differential hashing against both `go-zenon` and `zenon-rs`, passed `163` machine-checked Bend 2.0.40 + Lean 4.34.0 laws, and cleared 10-phase mixed-validator adversarial fuzzing in both 2-way and 3-way clusters with `0` splits. Exercise standard operator caution and keep verified cold backups before deploying production Pillar keys.
 
@@ -72,7 +72,7 @@ Layer 9:  internal/node       cmd/{znnd,libznn,devnet-keygen,genesishash,plasma-
 
 ### Prerequisites
 
-- **Go `1.26.0+`** (pure-Go builds for `znnd` require `CGO_ENABLED=0`; building the `libznn` C-ABI shared library requires a C compiler with `CGO_ENABLED=1`). If yours is older than the `toolchain` line in [`go.mod`](go.mod), the `go` command downloads that release, which our own builds use.
+- **Go `1.27.0+`** (pure-Go builds for `znnd` require `CGO_ENABLED=0`; building the `libznn` C-ABI shared library requires a C compiler with `CGO_ENABLED=1`). If yours is older than the `toolchain` line in [`go.mod`](go.mod), the `go` command downloads that release, which our own builds use.
 
 ### Build from Source
 

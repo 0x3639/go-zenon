@@ -1,8 +1,8 @@
 module github.com/zenon-network/go-zenon
 
-go 1.26.0
+go 1.27.0
 
-toolchain go1.26.12
+toolchain go1.27.5
 
 require (
 	github.com/cockroachdb/pebble/v2 v2.1.7
