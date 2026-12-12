@@ -84,14 +84,16 @@ type DetailedChainEventListener interface {
 
 // MomentumPoolConfig configures a MomentumPool instance.
 type MomentumPoolConfig struct {
-	NomStore        *storage.VersionedStore
-	ChainCache      *cache.ChainCache
-	SporkIndex      *SporkIndex
-	TimestampIndex  *TimestampIndex
-	DelegationIndex *DelegationIndex
-	AccountPool     *AccountPool
-	Params          *common.ProtocolParams
-	FinalityHook    func(frontierHeight uint64) uint64
+	NomStore            *storage.VersionedStore
+	ChainCache          *cache.ChainCache
+	SporkIndex          *SporkIndex
+	TimestampIndex      *TimestampIndex
+	DelegationIndex     *DelegationIndex
+	ExternalRevealIndex *ExternalEd25519RevealIndex
+	ActiveKeyCache      *ActiveKeyCache
+	AccountPool         *AccountPool
+	Params              *common.ProtocolParams
+	FinalityHook        func(frontierHeight uint64) uint64
 }
 
 // MomentumPool coordinates canonical momentum commits, rollbacks, finality
@@ -111,6 +113,8 @@ type MomentumPool struct {
 	sporkIdx    *SporkIndex
 	timeIdx     *TimestampIndex
 	delegIdx    *DelegationIndex
+	extRevIdx   *ExternalEd25519RevealIndex
+	keyCache    *ActiveKeyCache
 	accountPool *AccountPool
 	params      *common.ProtocolParams
 
@@ -188,6 +192,14 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	// Scope DelegationIndex.znnBalances strictly to delegating addresses (P3-06)
 	// before any RebuildFromStore so startup never scans non-delegating [0x08] keys.
 	delegIdx.SetBalanceStore(cfg.NomStore)
+	extRevIdx := cfg.ExternalRevealIndex
+	if extRevIdx == nil {
+		extRevIdx = NewExternalEd25519RevealIndex()
+	}
+	keyCache := cfg.ActiveKeyCache
+	if keyCache == nil {
+		keyCache = NewActiveKeyCache(DefaultActiveKeyCacheBytes)
+	}
 
 	view := cfg.NomStore.AcquireView()
 	if view == nil {
@@ -204,6 +216,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 			timeIdx.Reset()
 		}
 		delegIdx.Reset()
+		extRevIdx.Reset()
 	} else {
 		frontierHH := types.HashHeight{Hash: view.Hash, Height: view.Height}
 		if sporkIdx.Identifier() != frontierHH {
@@ -220,6 +233,12 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		}
 		if delegIdx.Identifier() != frontierHH {
 			if err := delegIdx.RebuildFromStore(view); err != nil {
+				view.Release()
+				return nil, err
+			}
+		}
+		if extRevIdx.Identifier() != frontierHH {
+			if err := extRevIdx.RebuildFromStore(view); err != nil {
 				view.Release()
 				return nil, err
 			}
@@ -252,6 +271,8 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		sporkIdx:    sporkIdx,
 		timeIdx:     timeIdx,
 		delegIdx:    delegIdx,
+		extRevIdx:   extRevIdx,
+		keyCache:    keyCache,
 		accountPool: cfg.AccountPool,
 		params:      params,
 	}
@@ -392,6 +413,17 @@ func (mp *MomentumPool) TimestampIndex() *TimestampIndex {
 // DelegationIndex returns mp's incrementally maintained DelegationIndex.
 func (mp *MomentumPool) DelegationIndex() *DelegationIndex {
 	return mp.delegIdx
+}
+
+// ExternalRevealIndex returns mp's O(1) ExternalEd25519RevealIndex (D-5).
+func (mp *MomentumPool) ExternalRevealIndex() *ExternalEd25519RevealIndex {
+	return mp.extRevIdx
+}
+
+// ActiveKeyCache returns mp's 512 MiB sharded ActiveKeyCache holding pre-expanded
+// PQ verifier keys (D-4, F-08).
+func (mp *MomentumPool) ActiveKeyCache() *ActiveKeyCache {
+	return mp.keyCache
 }
 
 // AccountPool returns mp's attached AccountPool (may be nil).
@@ -974,6 +1006,19 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 		mp.opMu.Unlock()
 		return nil, joinRollbackErr(err, rbErr)
 	}
+	postView := mp.nomStore.AcquireView()
+	if postView == nil {
+		rbErr := mp.rollbackNomAndIndexesLocked()
+		mp.opMu.Unlock()
+		return nil, joinRollbackErr(ErrMomentumPoolClosed, rbErr)
+	}
+	extErr := mp.extRevIdx.ApplyMomentumView(m.Height, m.Hash, m.PublicKey, postView)
+	postView.Release()
+	if extErr != nil {
+		rbErr := mp.rollbackNomAndIndexesLocked()
+		mp.opMu.Unlock()
+		return nil, joinRollbackErr(extErr, rbErr)
+	}
 
 	if mp.chainCache != nil {
 		prunes := extractAccountAcks(tx.Detailed.AccountBlocks)
@@ -994,6 +1039,11 @@ func (mp *MomentumPool) AddMomentumTransactionDeferred(tx *MomentumTransaction) 
 	if mp.accountPool != nil {
 		if len(tx.Detailed.AccountBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommittedAt(tx.Detailed.AccountBlocks, m.Height)
+		}
+		if superseded := ExtractSupersededAuthAddresses(fullPatch); len(superseded) > 0 {
+			if authEvicted, _ := mp.accountPool.evictSupersededAuthChainsDeferred(superseded, m.Height); len(authEvicted) > 0 {
+				apBatches = append(apBatches, authEvicted...)
+			}
 		}
 		if mp.accountPool.ReorgWindowOpen() {
 			if needSporkPrune {
@@ -1341,6 +1391,15 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	// ChainCache batch. NomStore has published the batch, so a failure of
 	// either is no longer a clean rejection.
 	postErr := errors.Join(delegStage.Publish(), timeStage.Publish())
+	if postErr == nil && mp.extRevIdx != nil {
+		postView := mp.nomStore.AcquireView()
+		if postView == nil {
+			postErr = ErrMomentumPoolClosed
+		} else {
+			postErr = mp.extRevIdx.ApplyCoalescedView(items, postView)
+			postView.Release()
+		}
+	}
 	if postErr == nil {
 		postErr = cachePrep.Commit()
 	}
@@ -1363,6 +1422,13 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 	if mp.accountPool != nil {
 		if len(allBlocks) > 0 {
 			apBatches = mp.accountPool.reconcileMomentumCommittedBlocks(allBlocks)
+		}
+		for _, item := range items {
+			if superseded := ExtractSupersededAuthAddresses(item.FullPatch); len(superseded) > 0 {
+				if authEvicted, _ := mp.accountPool.evictSupersededAuthChainsDeferred(superseded, item.Detailed.Momentum.Height); len(authEvicted) > 0 {
+					apBatches = append(apBatches, authEvicted...)
+				}
+			}
 		}
 		if mp.accountPool.ReorgWindowOpen() {
 			if needSporkPrune {
@@ -1632,6 +1698,7 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked() error {
 	sporkErr := mp.sporkIdx.RollbackToView(view)
 	delegErr := mp.delegIdx.RollbackToView(view)
 	timeErr := mp.timeIdx.ResyncTo(view, types.HashHeight{Hash: view.Hash, Height: view.Height})
+	mp.extRevIdx.RollbackToHash(view.Height, view.Hash)
 	return errors.Join(sporkErr, delegErr, timeErr)
 }
 
@@ -1669,12 +1736,16 @@ func (mp *MomentumPool) resyncIndexesToViewLocked(view *storage.FrontierView) er
 	frontier := types.HashHeight{Hash: view.Hash, Height: view.Height}
 	delegErr := mp.delegIdx.RollbackToView(view)
 	timeErr := mp.timeIdx.ResyncTo(view, frontier)
+	var revErr error
+	if mp.extRevIdx != nil && mp.extRevIdx.Identifier() != frontier {
+		revErr = mp.extRevIdx.RebuildFromStore(view)
+	}
 	cacheErr := mp.resyncChainCacheLocked(frontier)
 	var sporkErr error
 	if cacheErr == nil {
 		sporkErr = mp.resyncSporkIndexLocked(view)
 	}
-	return errors.Join(delegErr, timeErr, cacheErr, sporkErr)
+	return errors.Join(delegErr, timeErr, revErr, cacheErr, sporkErr)
 }
 
 // resyncSporkIndexLocked rolls SporkIndex back (or rebuilds it) to view and
@@ -1771,6 +1842,9 @@ func (mp *MomentumPool) Pop() error {
 		return err
 	}
 	mp.opMu.Unlock()
+	if mp.accountPool != nil {
+		mp.accountPool.UnwindAuthChangesTo(targetH)
+	}
 
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil && !mp.accountPool.ReorgWindowOpen() {
@@ -1835,6 +1909,9 @@ func (mp *MomentumPool) RollbackToDeferred(targetHeight uint64) (*DeferredChainE
 		return nil, err
 	}
 	mp.opMu.Unlock()
+	if mp.accountPool != nil {
+		mp.accountPool.UnwindAuthChangesTo(targetHeight)
+	}
 
 	var apBatches []accountDeletionBatch
 	if mp.accountPool != nil && !mp.accountPool.ReorgWindowOpen() {
@@ -1876,6 +1953,7 @@ func (mp *MomentumPool) syncIndexesAfterPopLocked(targetHeight uint64) error {
 	// Verify the full (Height, Hash) identifier, rebuilding from NomStore when
 	// the index is behind or its retained hash history cannot vouch for it.
 	timeErr := mp.timeIdx.ResyncTo(view, frontier)
+	mp.extRevIdx.RollbackToHash(view.Height, view.Hash)
 	if err := errors.Join(delegErr, timeErr); err != nil {
 		return err
 	}

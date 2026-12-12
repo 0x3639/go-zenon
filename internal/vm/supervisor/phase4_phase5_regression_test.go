@@ -712,7 +712,7 @@ func TestP4_09_CustomProtocolParamsSporkIDsInSupervisorAndStake(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SporkMaskErr: %v", err)
 	}
-	wantMask := common.SporkVariantKey(false, false, false, true, false)
+	wantMask := uint64(common.SporkVariantKey(false, false, false, true, false))
 	if mask != wantMask {
 		t.Fatalf("SporkMaskErr with customDP = %d, want %d", mask, wantMask)
 	}
@@ -1226,7 +1226,7 @@ func TestPhase2_Finding3_SupervisorSporkAtAcknowledgedHeight(t *testing.T) {
 	defer ctx5.Release()
 	active5, err := ctx5.IsSporkActiveErr(types.DynamicPlasmaSpork)
 	mask5, mErr := ctx5.SporkMaskErr()
-	wantMask := common.SporkVariantKey(true, false, false, true, false)
+	wantMask := uint64(common.SporkVariantKey(true, false, false, true, false))
 	if err != nil || !active5 || mErr != nil || mask5 != wantMask {
 		t.Fatalf("h=5 (landed=5, enf=3): active=(%v,%v) mask=(%d,%v), want (true,nil)/(%d,nil)",
 			active5, err, mask5, mErr, wantMask)
@@ -1264,25 +1264,25 @@ func TestAuditRemoveTokenPairZeroZTS(t *testing.T) {
 		name     string
 		enableDP bool
 		enablePT bool
-		wantMask uint8
+		wantMask uint64
 	}{
 		{
 			name:     "mask_00111_mainnet_now",
 			enableDP: false,
 			enablePT: false,
-			wantMask: common.SporkVariantKey(true, true, true, false, false),
+			wantMask: uint64(common.SporkVariantKey(true, true, true, false, false)),
 		},
 		{
 			name:     "mask_01111_mainnet_plus_dp",
 			enableDP: true,
 			enablePT: false,
-			wantMask: common.SporkVariantKey(true, true, true, true, false),
+			wantMask: uint64(common.SporkVariantKey(true, true, true, true, false)),
 		},
 		{
 			name:     "mask_11111_all_sporks",
 			enableDP: true,
 			enablePT: true,
-			wantMask: common.SporkVariantKey(true, true, true, true, true),
+			wantMask: uint64(common.SporkVariantKey(true, true, true, true, true)),
 		},
 	}
 
