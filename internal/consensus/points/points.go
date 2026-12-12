@@ -10,6 +10,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/consensus/election"
+	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/storage"
 	"github.com/zenon-network/go-zenon/internal/types"
@@ -457,8 +458,33 @@ func (s *PointStore) getPeriodPointWithFrontier(
 		prevHash = first.PreviousHash
 		endHash = last.Hash
 		for _, m := range revBlocks {
-			if len(m.PublicKey) == 32 {
-				prodAddr := types.PubKeyToAddress(m.PublicKey)
+			var (
+				prodAddr types.Address
+				haveProd bool
+			)
+			switch {
+			case len(m.PublicKey) == crypto.Ed25519PubKeySize:
+				prodAddr = types.PubKeyToAddress(m.PublicKey)
+				haveProd = true
+			case len(m.PublicKey) == crypto.WireEd25519PubSize && m.PublicKey[0] == crypto.AlgEd25519:
+				prodAddr = types.PubKeyToAddress(m.PublicKey[1:])
+				haveProd = true
+			case len(m.PublicKey) > 0:
+				// Verify canonical PQ wire public key encoding, then credit the elected
+				// slot producer (which Consensus.VerifySeal already bound to m.PublicKey
+				// via either native 0x02 derivation or AuthRegistry EffectiveAuthRecordAt).
+				// Never match DerivePQAddressFromWire(m.PublicKey) directly against
+				// addrToName: a squatter Pillar registering that 0x02 address as its
+				// BlockProducingAddress must never steal an AuthRegistry-rotated Pillar's
+				// epoch credits (R1-H1).
+				if _, dErr := types.DerivePQAddressFromWire(m.PublicKey); dErr == nil {
+					if slotProd, ok := election.SlotProducerAt(ed, s.ticker, tick, m.TimestampUnix); ok {
+						prodAddr = slotProd
+						haveProd = true
+					}
+				}
+			}
+			if haveProd {
 				if name, ok := addrToName[prodAddr]; ok {
 					content[name].FactualNum++
 				}
