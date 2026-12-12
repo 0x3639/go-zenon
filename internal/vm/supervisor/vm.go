@@ -18,6 +18,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/storage"
 	"github.com/zenon-network/go-zenon/internal/types"
 	"github.com/zenon-network/go-zenon/internal/vm/abi_common"
+	"github.com/zenon-network/go-zenon/internal/vm/contracts/auth_registry"
 	"github.com/zenon-network/go-zenon/internal/vm/contracts/plasma"
 	"github.com/zenon-network/go-zenon/internal/vm/verifier"
 	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
@@ -387,6 +388,16 @@ func (vm *VM) ApplySend(ctx *AccountVmContext, block *nom.AccountBlock) error {
 		if err := method.ValidateSendBlock(block); err != nil {
 			return err
 		}
+		if block.ToAddress == types.AuthRegistryContract && method.Selector() == auth_registry.SelectorRescueWithPoKoS {
+			if err := auth_registry.VerifyRescueSendProof(
+				ctx.GetMomentumStore(),
+				ctx.Params(),
+				abi_common.EffectiveInclusionHeight(ctx),
+				block,
+			); err != nil {
+				return err
+			}
+		}
 		if isDP {
 			if err := checkSporkGatedSendRules(block); err != nil {
 				return err
@@ -693,6 +704,18 @@ func (vm *VM) GenerateEmbeddedReceive(
 	if err != nil {
 		return nil, nil, vmerr.InternalError(err)
 	}
+	// Pin true inclusion height and inclusion MomentumStore BEFORE rewinding
+	// ctx.momentumStore / ctx.frontierMomentum to targetMA so H_inc-gated rules
+	// (AccountBlock v2 emission, AuthRegistry, Spork #14 sunset) always observe
+	// the true inclusion era rather than targetMA (Landmines #9 & #10, R4-03).
+	if ctx.inclusionHeight == 0 && msHH.Height > 0 {
+		ctx.inclusionHeight = msHH.Height + 1
+		defer func() { ctx.inclusionHeight = 0 }()
+	}
+	if ctx.inclusionMomentumStore == nil {
+		ctx.inclusionMomentumStore = ms
+		defer func() { ctx.inclusionMomentumStore = nil }()
+	}
 	if msHH != targetMA {
 		maStore, releaseMA, err := loadHistoricalMomentumStore(ctx, targetMA)
 		if err != nil {
@@ -781,7 +804,11 @@ func (vm *VM) GenerateEmbeddedReceive(
 		return tx, nom.ErrMaxDescendantDepth, rErr
 	}
 	chainID := resolveChainID(ctx)
-	version := ctx.Params().Config().AccountBlockVersion
+	version, vErr := resolveEmbeddedBlockVersion(ctx)
+	if vErr != nil {
+		ctx.Reset()
+		return nil, vErr, vErr
+	}
 	for _, dblock := range descendants {
 		if dblock == nil {
 			tx, rErr := vm.rollbackEmbedded(ctx, sendBlock, targetMA, vmerr.ErrInvalidArguments)
@@ -829,6 +856,10 @@ func (vm *VM) rollbackEmbedded(
 
 	var refundDescendants []*nom.AccountBlock
 	if !sendBlock.Amount.IsZero() {
+		version, vErr := resolveEmbeddedBlockVersion(ctx)
+		if vErr != nil {
+			return nil, vErr
+		}
 		refund := abi_common.NewContractSendBlock(
 			ctx.address,
 			sendBlock.Address,
@@ -836,7 +867,7 @@ func (vm *VM) rollbackEmbedded(
 			sendBlock.Amount,
 			nil,
 		)
-		refund.Version = ctx.Params().Config().AccountBlockVersion
+		refund.Version = version
 		refund.ChainIdentifier = resolveChainID(ctx)
 		refund.MomentumAcknowledged = targetMA
 
@@ -874,7 +905,10 @@ func (vm *VM) finalizeEmbedded(
 		return nil, vmerr.InternalError(err)
 	}
 
-	version := ctx.Params().Config().AccountBlockVersion
+	version, vErr := resolveEmbeddedBlockVersion(ctx)
+	if vErr != nil {
+		return nil, vErr
+	}
 	chainID := resolveChainID(ctx)
 
 	curPrevHash := prevHH.Hash
@@ -958,4 +992,32 @@ func resolveChainID(ctx *AccountVmContext) uint64 {
 		}
 	}
 	return 1
+}
+
+// resolveEmbeddedBlockVersion returns AccountBlockVersionV2 (2) whenever
+// SporkBitPQAccounts (#10) is active at ctx's effective inclusion height,
+// and AccountBlockVersion (1) otherwise (Landmine #10, R4-03).
+func resolveEmbeddedBlockVersion(ctx *AccountVmContext) (uint64, error) {
+	v1 := uint64(1)
+	v2 := uint64(2)
+	if ctx != nil && ctx.Params() != nil {
+		cfg := ctx.Params().Config()
+		if cfg.AccountBlockVersion != 0 {
+			v1 = cfg.AccountBlockVersion
+		}
+		if cfg.AccountBlockVersionV2 != 0 {
+			v2 = cfg.AccountBlockVersionV2
+		}
+	}
+	if ctx == nil {
+		return v1, nil
+	}
+	incMask, err := ctx.InclusionSporkMaskErr()
+	if err != nil {
+		return 0, vmerr.InternalError(err)
+	}
+	if (incMask & uint64(pow.SporkBitPQAccounts)) != 0 {
+		return v2, nil
+	}
+	return v1, nil
 }

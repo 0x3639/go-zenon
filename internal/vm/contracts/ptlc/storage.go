@@ -284,10 +284,22 @@ func DeletePtlcReclaimLock(ctx abi_common.VmContext, id types.Hash) error {
 // Point, Destination, Preimage & Witness Validation (spec/07 §4)
 // -----------------------------------------------------------------------------
 
-// IsPayableDestination reports whether addr is a payable user address:
-// addr[0] == 0x00 && addr != ZeroAddress (spec/07 §4).
+// IsPayableDestination reports whether addr is a classical 0x00 payable user
+// address: addr[0] == 0x00 && addr != ZeroAddress (spec/07 §4).
 func IsPayableDestination(addr types.Address) bool {
 	return addr[0] == 0x00 && addr != types.ZeroAddress
+}
+
+// IsPayableDestinationForEra reports whether addr is a payable user address
+// ({0x00} pre-Spork #10; {0x00, 0x02} once SporkBitPQAccounts is active, F-10.2).
+func IsPayableDestinationForEra(addr types.Address, pqAccountsActive bool) bool {
+	if addr == types.ZeroAddress {
+		return false
+	}
+	if pqAccountsActive && addr[0] == types.PQUserAddrByte {
+		return true
+	}
+	return addr[0] == types.UserAddrByte
 }
 
 // ValidatePointLock validates pointType and pointLock bytes per spec/07 §4:
@@ -333,14 +345,14 @@ func ValidatePointLock(pointType uint8, pointLock []byte, allowSecp256k1 bool) e
 	}
 }
 
-func validateCreateDestination(pointType uint8, dest types.Address) error {
+func validateCreateDestination(pointType uint8, dest types.Address, pqAccountsActive bool) error {
 	if pointType == PointTypeSecp256k1Point {
-		if !IsPayableDestination(dest) {
+		if !IsPayableDestinationForEra(dest, pqAccountsActive) {
 			return vmerr.ErrInvalidDestination
 		}
 		return nil
 	}
-	if dest != types.ZeroAddress && !IsPayableDestination(dest) {
+	if dest != types.ZeroAddress && !IsPayableDestinationForEra(dest, pqAccountsActive) {
 		return vmerr.ErrInvalidDestination
 	}
 	return nil

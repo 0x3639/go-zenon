@@ -60,6 +60,8 @@ func (c *parityVmCtx) Params() *common.ProtocolParams                { return c.
 func (c *parityVmCtx) EpochStatsProvider() engine.EpochStatsProvider { return c.statsProvider }
 func (c *parityVmCtx) IsSporkActive(id types.Hash) bool              { return c.sporks[id] }
 func (c *parityVmCtx) SporkMask() uint64                             { return 0 }
+func (c *parityVmCtx) InclusionHeight() uint64                       { return 0 }
+func (c *parityVmCtx) InclusionMomentumStore() *chain.MomentumStore  { return c.GetMomentumStore() }
 func (c *parityVmCtx) GetStorage(key []byte) ([]byte, error) {
 	v, ok, err := c.as.GetStorage(key)
 	if err != nil || !ok {

@@ -4,6 +4,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/nom"
+	"github.com/zenon-network/go-zenon/internal/storage"
 	"github.com/zenon-network/go-zenon/internal/types"
 	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
 )
@@ -15,11 +16,12 @@ type MomentumStoreLoader func(hh types.HashHeight) (*chain.MomentumStore, func()
 // Context provides read-only chain state, protocol parameters, and optional
 // Stage-2 pre-verification caches to the AccountBlock and Momentum verifiers.
 type Context struct {
-	momentumPool *chain.MomentumPool
-	accountPool  *chain.AccountPool
-	pinnedStore  *chain.MomentumStore
-	storeLoader  MomentumStoreLoader
-	params       *common.ProtocolParams
+	momentumPool    *chain.MomentumPool
+	accountPool     *chain.AccountPool
+	pinnedStore     *chain.MomentumStore
+	storeLoader     MomentumStoreLoader
+	params          *common.ProtocolParams
+	inclusionHeight uint64
 
 	preverifiedBlocks map[*nom.AccountBlock]*PreverifiedBlock
 	preverifiedMom    *PreverifiedMomentum
@@ -110,6 +112,28 @@ func (c *Context) WithPreverified(blocks ...*PreverifiedBlock) *Context {
 		}
 	}
 	cp.preverifiedBlocks = m
+	return &cp
+}
+
+// InclusionHeight returns the explicit inclusion momentum height configured on ctx (or 0 when unset).
+func (c *Context) InclusionHeight() uint64 {
+	if c == nil {
+		return 0
+	}
+	return c.inclusionHeight
+}
+
+// WithInclusionHeight returns a shallow copy of ctx evaluating H_inc-gated
+// consensus rules (Spork #10 PQAccounts, Spork #14 LegacyCryptoSunset, Step-0
+// AuthRegistry promotions) at exact momentum height h.
+func (c *Context) WithInclusionHeight(h uint64) *Context {
+	var cp Context
+	if c != nil {
+		cp = *c
+	} else {
+		cp.params = defaultAlphanetParams
+	}
+	cp.inclusionHeight = h
 	return &cp
 }
 
@@ -214,8 +238,21 @@ func (c *Context) AccountStoreAt(
 	addr types.Address,
 	hh types.HashHeight,
 ) (*chain.AccountStore, func(), error) {
+	return c.AccountStoreAtOverBase(frontierStore, addr, hh, nil, nil)
+}
+
+// AccountStoreAtOverBase resolves the read-only AccountStore at (addr, hh),
+// layering any uncommitted AccountPool entries over an optional custom committed
+// base reader (such as a Step-0 AuthRegistryContract overlay; H-3).
+func (c *Context) AccountStoreAtOverBase(
+	frontierStore *chain.MomentumStore,
+	addr types.Address,
+	hh types.HashHeight,
+	baseReader storage.KVReader,
+	basePrefix []byte,
+) (*chain.AccountStore, func(), error) {
 	if c != nil && c.accountPool != nil {
-		as, release, err := c.accountPool.GetAccountStore(addr, hh)
+		as, release, err := c.accountPool.GetAccountStoreOverBase(addr, hh, baseReader, basePrefix)
 		if err != nil {
 			return nil, func() {}, err
 		}

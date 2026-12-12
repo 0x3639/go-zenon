@@ -14,6 +14,11 @@ import (
 	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
 )
 
+var (
+	selAuthRescueWithPoKoS            = [4]byte{0x60, 0xc3, 0xb4, 0x70}
+	selAuthUpgradeHybridToPureMLDSA44 = [4]byte{0xe2, 0x04, 0x3a, 0x81}
+)
+
 // VerifyAccountBlock verifies an AccountBlock following the exact spec/05 §3.1
 // check order:
 //   - strictPoW=true: standalone mempool admission (AccountBlock)
@@ -125,6 +130,48 @@ type accountBlockVerifier struct {
 	params               *common.ProtocolParams
 	strictPoW            bool
 	contractReceiveRules bool
+
+	incMaskResolved bool
+	incMask         uint64
+}
+
+func (v *accountBlockVerifier) effectiveParams() *common.ProtocolParams {
+	if v != nil && v.params != nil {
+		return v.params
+	}
+	if v != nil && v.ctx != nil {
+		return v.ctx.Params()
+	}
+	return defaultAlphanetParams
+}
+
+func (v *accountBlockVerifier) effectiveInclusionHeight() uint64 {
+	if v.ctx != nil && v.ctx.inclusionHeight > 0 {
+		return v.ctx.inclusionHeight
+	}
+	if v.ac != nil && v.ac.frontierHH.Height > 0 {
+		return v.ac.frontierHH.Height + 1
+	}
+	return 0
+}
+
+func (v *accountBlockVerifier) getIncSporkMask() (uint64, error) {
+	if v.incMaskResolved {
+		return v.incMask, nil
+	}
+	incH := v.effectiveInclusionHeight()
+	if incH <= 1 || v.ac == nil || v.ac.frontierStore == nil {
+		v.incMaskResolved = true
+		v.incMask = 0
+		return 0, nil
+	}
+	mask, err := sporkMaskAtHeight(v.ac.frontierStore, incH, v.effectiveParams())
+	if err != nil {
+		return 0, err
+	}
+	v.incMaskResolved = true
+	v.incMask = mask
+	return mask, nil
 }
 
 // all executes the exact 12-step spec/05 §3.1 #3 verification sequence.
@@ -171,8 +218,99 @@ func (v *accountBlockVerifier) version(block *nom.AccountBlock) error {
 	if block.Version == 0 {
 		return vmerr.ErrABVersionMissing
 	}
-	if block.Version != v.params.Config().AccountBlockVersion {
+	incMask, err := v.getIncSporkMask()
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	params := v.effectiveParams()
+	v1 := params.Config().AccountBlockVersion
+	v2 := params.Config().AccountBlockVersionV2
+	if v2 == 0 {
+		v2 = 2
+	}
+	isPQAtInc := (incMask & uint64(pow.SporkBitPQAccounts)) != 0
+	isSunsetAtInc := (incMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0
+
+	if !isPQAtInc {
+		if block.Version != v1 {
+			return vmerr.ErrABVersionInvalid
+		}
+		if len(block.ProofWitness) != 0 || len(block.EquiXSolution) != 0 {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+		return nil
+	}
+
+	if block.Version != v1 && block.Version != v2 {
 		return vmerr.ErrABVersionInvalid
+	}
+	if block.Version == v1 {
+		if isSunsetAtInc {
+			return vmerr.ErrABLegacyCryptoDisabled
+		}
+		if len(block.ProofWitness) != 0 || len(block.EquiXSolution) != 0 {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+		if types.IsEmbeddedAddress(block.Address) || block.Address[0] == types.PQUserAddrByte {
+			return vmerr.ErrABVersionInvalid
+		}
+		if v.ac != nil && v.ac.frontierStore != nil {
+			rec, hasRec, rErr := v.ac.frontierStore.EffectiveAuthRecordAt(block.Address, v.effectiveInclusionHeight())
+			if rErr != nil {
+				return vmerr.InternalError(rErr)
+			}
+			if hasRec && rec.HasActiveKey() {
+				return vmerr.ErrABVersionInvalid
+			}
+		}
+		if v.ac != nil && v.ac.accountStore != nil {
+			if _, hasCached, cErr := v.ac.accountStore.GetCachedPublicKey(); cErr != nil {
+				return vmerr.InternalError(cErr)
+			} else if hasCached {
+				return vmerr.ErrABVersionInvalid
+			}
+		}
+		return nil
+	}
+	return v.validateV2WitnessBounds(block)
+}
+
+func (v *accountBlockVerifier) validateV2WitnessBounds(block *nom.AccountBlock) error {
+	if types.IsEmbeddedAddress(block.Address) {
+		if len(block.ProofWitness) != 0 || len(block.EquiXSolution) != 0 {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+		return nil
+	}
+	if block.Difficulty > 0 {
+		if len(block.EquiXSolution) != crypto.EquiXSolutionSize {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+	} else if len(block.EquiXSolution) != 0 {
+		return vmerr.ErrABWitnessBoundsInvalid
+	}
+	if len(block.ProofWitness) > 0 {
+		if len(block.ProofWitness) > crypto.MaxSingleProofWitnessBytes {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+		if block.BlockType != nom.BlockTypeUserSend ||
+			block.ProofWitness[0] != crypto.AlgProofWHIRSha3V1 {
+			return vmerr.ErrABProofWitnessInvalid
+		}
+		switch block.ToAddress {
+		case types.AuthRegistryContract:
+			if len(block.Data) < 4 {
+				return vmerr.ErrABProofWitnessInvalid
+			}
+			var sel [4]byte
+			copy(sel[:], block.Data[:4])
+			if sel != selAuthRescueWithPoKoS {
+				return vmerr.ErrABProofWitnessInvalid
+			}
+		case types.SettlementContract:
+		default:
+			return vmerr.ErrABProofWitnessInvalid
+		}
 	}
 	return nil
 }
@@ -209,6 +347,13 @@ func (v *accountBlockVerifier) blockType(block *nom.AccountBlock) error {
 	}
 	if block.BlockType != nom.BlockTypeUserSend && block.BlockType != nom.BlockTypeUserReceive {
 		return vmerr.ErrABTypeMustBeUser
+	}
+	incMask, err := v.getIncSporkMask()
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	if !types.IsAllowedUserSenderForSporkMask(block.Address, incMask) {
+		return vmerr.ErrABUnsupportedAddressClass
 	}
 	return nil
 }
@@ -247,13 +392,45 @@ func (v *accountBlockVerifier) amounts(block *nom.AccountBlock) error {
 
 // Step 5: pow.
 func (v *accountBlockVerifier) pow(block *nom.AccountBlock) error {
+	params := v.effectiveParams()
+	if block.Version >= 2 {
+		if types.IsEmbeddedAddress(block.Address) {
+			if block.Difficulty != 0 {
+				return vmerr.ErrABPoWInvalid
+			}
+			return nil
+		}
+		if block.Difficulty == 0 {
+			if len(block.EquiXSolution) != 0 {
+				return vmerr.ErrABWitnessBoundsInvalid
+			}
+			return nil
+		}
+		if block.Difficulty > params.Config().PostDPMaxDifficultyForAccountBlock {
+			return vmerr.ErrABPoWInvalid
+		}
+		if len(block.EquiXSolution) != crypto.EquiXSolutionSize {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
+		if pv := v.ctx.preverifiedBlock(block); pv.matchesPoW(block) {
+			if !pv.PoWOK {
+				return vmerr.ErrABPoWInvalid
+			}
+			return nil
+		}
+		if !pow.CheckEquiXPoW(block) {
+			return vmerr.ErrABPoWInvalid
+		}
+		return nil
+	}
+
 	if block.Difficulty == 0 {
 		return nil
 	}
 	if types.IsEmbeddedAddress(block.Address) {
 		return vmerr.ErrABPoWInvalid
 	}
-	if v.strictPoW && block.Difficulty > v.params.Config().PostDPMaxDifficultyForAccountBlock {
+	if v.strictPoW && block.Difficulty > params.Config().PostDPMaxDifficultyForAccountBlock {
 		return vmerr.ErrABPoWInvalid
 	}
 	if block.Difficulty < (uint64(1) << 63) {
@@ -571,7 +748,55 @@ func (v *accountBlockVerifier) hash(block *nom.AccountBlock) error {
 	return nil
 }
 
-// §3.2 Step 4: signature (non-panicking Ed25519 verification).
+type resolvedUserAuth struct {
+	fromAuthRegistry bool
+	pubWire          []byte
+}
+
+func (v *accountBlockVerifier) resolveV2UserAuth(block *nom.AccountBlock) (resolvedUserAuth, error) {
+	incH := v.effectiveInclusionHeight()
+	if v.ac != nil && v.ac.frontierStore != nil {
+		rec, hasRec, err := v.ac.frontierStore.EffectiveAuthRecordAt(block.Address, incH)
+		if err != nil {
+			return resolvedUserAuth{}, vmerr.InternalError(err)
+		}
+		if hasRec && rec.HasActiveKey() {
+			if len(block.PublicKey) != 0 {
+				return resolvedUserAuth{}, vmerr.ErrABPublicKeyMustBeCached
+			}
+			return resolvedUserAuth{
+				fromAuthRegistry: true,
+				pubWire:          rec.ActivePubKeyWire(),
+			}, nil
+		}
+	}
+
+	if v.ac != nil && v.ac.accountStore != nil {
+		cachedWire, hasCached, err := v.ac.accountStore.GetCachedPublicKey()
+		if err != nil {
+			return resolvedUserAuth{}, vmerr.InternalError(err)
+		}
+		if hasCached {
+			if len(block.PublicKey) != 0 {
+				return resolvedUserAuth{}, vmerr.ErrABPublicKeyMustBeCached
+			}
+			return resolvedUserAuth{
+				fromAuthRegistry: false,
+				pubWire:          cachedWire,
+			}, nil
+		}
+	}
+
+	if len(block.PublicKey) == 0 {
+		return resolvedUserAuth{}, vmerr.ErrABPublicKeyMissing
+	}
+	return resolvedUserAuth{
+		fromAuthRegistry: false,
+		pubWire:          block.PublicKey,
+	}, nil
+}
+
+// §3.2 Step 4: signature (non-panicking Ed25519 & Phase 1A PQ BoundSigningDigest verification).
 func (v *accountBlockVerifier) signature(block *nom.AccountBlock) error {
 	if types.IsEmbeddedAddress(block.Address) {
 		if len(block.PublicKey) != 0 {
@@ -580,21 +805,127 @@ func (v *accountBlockVerifier) signature(block *nom.AccountBlock) error {
 		if len(block.Signature) != 0 {
 			return vmerr.ErrABSignatureMustBeZero
 		}
+		if block.Version >= 2 {
+			return v.validateV2WitnessBounds(block)
+		}
+		if len(block.ProofWitness) != 0 || len(block.EquiXSolution) != 0 {
+			return vmerr.ErrABWitnessBoundsInvalid
+		}
 		return nil
+	}
+
+	incMask, err := v.getIncSporkMask()
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	if !types.IsAllowedUserSenderForSporkMask(block.Address, incMask) {
+		return vmerr.ErrABUnsupportedAddressClass
+	}
+	isPQAtInc := (incMask & uint64(pow.SporkBitPQAccounts)) != 0
+	isSunsetAtInc := (incMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0
+
+	if block.Version < 2 {
+		if isSunsetAtInc {
+			return vmerr.ErrABLegacyCryptoDisabled
+		}
+		if isPQAtInc {
+			if block.Address[0] == types.PQUserAddrByte {
+				return vmerr.ErrABVersionInvalid
+			}
+			if v.ac != nil && v.ac.frontierStore != nil {
+				rec, hasRec, rErr := v.ac.frontierStore.EffectiveAuthRecordAt(block.Address, v.effectiveInclusionHeight())
+				if rErr != nil {
+					return vmerr.InternalError(rErr)
+				}
+				if hasRec && rec.HasActiveKey() {
+					return vmerr.ErrABVersionInvalid
+				}
+			}
+			if v.ac != nil && v.ac.accountStore != nil {
+				if _, hasCached, cErr := v.ac.accountStore.GetCachedPublicKey(); cErr != nil {
+					return vmerr.InternalError(cErr)
+				} else if hasCached {
+					return vmerr.ErrABVersionInvalid
+				}
+			}
+		}
+		if len(block.Signature) == 0 {
+			return vmerr.ErrABSignatureMissing
+		}
+		if len(block.PublicKey) == 0 {
+			return vmerr.ErrABPublicKeyMissing
+		}
+		if pv := v.ctx.preverifiedBlock(block); pv.matchesSig(block) {
+			if !pv.SigOK {
+				return vmerr.ErrABSignatureInvalid
+			}
+			return nil
+		}
+		if len(block.PublicKey) != 32 || !crypto.VerifyEd25519(block.PublicKey, block.Hash[:], block.Signature) {
+			return vmerr.ErrABSignatureInvalid
+		}
+		return nil
+	}
+
+	if !isPQAtInc {
+		return vmerr.ErrABVersionInvalid
+	}
+	if err := v.validateV2WitnessBounds(block); err != nil {
+		return err
 	}
 	if len(block.Signature) == 0 {
 		return vmerr.ErrABSignatureMissing
 	}
-	if len(block.PublicKey) == 0 {
-		return vmerr.ErrABPublicKeyMissing
+	resolved, err := v.resolveV2UserAuth(block)
+	if err != nil {
+		return err
 	}
-	if pv := v.ctx.preverifiedBlock(block); pv.matchesSig(block) {
+	pubAlg, pErr := crypto.ValidatePublicKeyWire(resolved.pubWire)
+	if pErr != nil {
+		return vmerr.ErrABSignatureInvalid
+	}
+	sigAlg, sErr := crypto.ValidateSignatureWire(block.Signature)
+	if sErr != nil || sigAlg != pubAlg {
+		return vmerr.ErrABSignatureInvalid
+	}
+
+	if isSunsetAtInc {
+		switch pubAlg {
+		case crypto.AlgEd25519:
+			return vmerr.ErrABLegacyCryptoDisabled
+		case crypto.AlgHybridEdMLDSA44:
+			if !isPostSunsetHybridUpgradeEscape(block) {
+				return vmerr.ErrABLegacyCryptoDisabled
+			}
+		}
+	}
+
+	if pv := v.ctx.preverifiedBlock(block); pv.matchesAuthSig(block, resolved.pubWire, isSunsetAtInc) {
 		if !pv.SigOK {
 			return vmerr.ErrABSignatureInvalid
 		}
 		return nil
 	}
-	if len(block.PublicKey) != 32 || !crypto.VerifyEd25519(block.PublicKey, block.Hash[:], block.Signature) {
+
+	var parsedKey *crypto.ParsedPQPublicKey
+	if v.ac != nil && v.ac.frontierStore != nil {
+		if kc := v.ac.frontierStore.ActiveKeyCache(); kc != nil {
+			parsedKey, pErr = kc.GetOrParse(block.Address, resolved.pubWire)
+		}
+	}
+	if parsedKey == nil && pErr == nil {
+		parsedKey, pErr = crypto.ParsePQPublicKey(resolved.pubWire)
+	}
+	if pErr != nil || parsedKey == nil {
+		return vmerr.ErrABSignatureInvalid
+	}
+	if isSunsetAtInc && pubAlg == crypto.AlgHybridEdMLDSA44 {
+		if !parsedKey.VerifyHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, block.Hash[:], block.Signature) {
+			return vmerr.ErrABSignatureInvalid
+		}
+		return nil
+	}
+	if !parsedKey.VerifyBound(crypto.DomainAccountBlockV2, block.Hash[:], block.Signature) {
 		return vmerr.ErrABSignatureInvalid
 	}
 	return nil
@@ -605,10 +936,38 @@ func (v *accountBlockVerifier) producer(block *nom.AccountBlock) error {
 	if types.IsEmbeddedAddress(block.Address) {
 		return nil
 	}
-	if types.PubKeyToAddress(block.PublicKey) != block.Address {
-		return vmerr.ErrABPublicKeyWrongAddress
+	if block.Version < 2 {
+		if types.PubKeyToAddress(block.PublicKey) != block.Address {
+			return vmerr.ErrABPublicKeyWrongAddress
+		}
+		return nil
 	}
-	return nil
+
+	resolved, err := v.resolveV2UserAuth(block)
+	if err != nil {
+		return err
+	}
+	if resolved.fromAuthRegistry {
+		return nil
+	}
+	switch block.Address[0] {
+	case types.UserAddrByte:
+		// R4-01: 0x00 Path B/C (without AuthRegistry PoP registration) permits ONLY 0x00 Ed25519.
+		if len(resolved.pubWire) != crypto.WireEd25519PubSize ||
+			resolved.pubWire[0] != crypto.AlgEd25519 ||
+			types.PubKeyToAddress(resolved.pubWire[1:]) != block.Address {
+			return vmerr.ErrABPublicKeyWrongAddress
+		}
+		return nil
+	case types.PQUserAddrByte:
+		derived, dErr := types.DerivePQAddressFromWire(resolved.pubWire)
+		if dErr != nil || derived != block.Address {
+			return vmerr.ErrABPublicKeyWrongAddress
+		}
+		return nil
+	default:
+		return vmerr.ErrABUnsupportedAddressClass
+	}
 }
 
 // §3.2 Step 6: plasmaFields (enforced when contractReceiveRules == true).

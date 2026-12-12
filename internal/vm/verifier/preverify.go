@@ -2,11 +2,15 @@ package verifier
 
 import (
 	"bytes"
+	"crypto/sha3"
+	"encoding/binary"
 
+	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/pow"
+	"github.com/zenon-network/go-zenon/internal/storage"
 	"github.com/zenon-network/go-zenon/internal/types"
 )
 
@@ -17,10 +21,12 @@ type PreverifyFlags uint8
 const (
 	// PreverifyHash indicates ComputeHash() == Hash was evaluated.
 	PreverifyHash PreverifyFlags = 1 << iota
-	// PreverifySig indicates Ed25519 signature verification over Hash was evaluated.
+	// PreverifySig indicates classical v1 Ed25519 signature verification over Hash was evaluated.
 	PreverifySig
-	// PreverifyPoW indicates CheckPoWNonce (for 0 < Difficulty < 2^63) was evaluated.
+	// PreverifyPoW indicates PoW (v1 SHA3-256 or v2 Equi-X) was evaluated.
 	PreverifyPoW
+	// PreverifyAuthSig indicates v2 BoundSigningDigest PQ/cached-key signature verification was evaluated.
+	PreverifyAuthSig
 )
 
 // PreverifiedBlock caches Stage-2 stateless cryptographic verdicts bound to an
@@ -48,13 +54,17 @@ type PreverifiedBlock struct {
 
 	// hashSnap is set only by PreverifyAccountBlock alongside PreverifyHash;
 	// a PreverifiedBlock built any other way never reuses HashOK.
-	hashSnap     *accountBlockHashSnapshot
-	pubKeySnap   []byte
-	sigSnap      []byte
-	addrSnap     types.Address
-	prevHashSnap types.Hash
-	diffSnap     uint64
-	nonceSnap    nom.Nonce
+	hashSnap      *accountBlockHashSnapshot
+	pubKeySnap    []byte
+	sigSnap       []byte
+	authTupleSnap [32]byte
+	versionSnap   uint64
+	chainIDSnap   uint64
+	addrSnap      types.Address
+	prevHashSnap  types.Hash
+	diffSnap      uint64
+	nonceSnap     nom.Nonce
+	equiXSnap     []byte
 }
 
 // accountBlockHashInputs holds the fixed-width AccountBlock fields that enter
@@ -166,35 +176,110 @@ func (pv *PreverifiedBlock) matchesSig(block *nom.AccountBlock) bool {
 		pv.Block == block &&
 		pv.BlockHash == block.Hash &&
 		pv.ValidMask&PreverifySig != 0 &&
+		block.Version < 2 &&
 		bytes.Equal(pv.pubKeySnap, block.PublicKey) &&
 		bytes.Equal(pv.sigSnap, block.Signature)
 }
 
-func (pv *PreverifiedBlock) matchesPoW(block *nom.AccountBlock) bool {
+func (pv *PreverifiedBlock) matchesAuthSig(block *nom.AccountBlock, effectivePubWire []byte, isPostSunset bool) bool {
 	return pv != nil && block != nil &&
 		pv.Block == block &&
 		pv.BlockHash == block.Hash &&
-		pv.ValidMask&PreverifyPoW != 0 &&
-		pv.addrSnap == block.Address &&
-		pv.prevHashSnap == block.PreviousHash &&
-		pv.diffSnap == block.Difficulty &&
-		pv.nonceSnap == block.Nonce
+		pv.ValidMask&PreverifyAuthSig != 0 &&
+		block.Version >= 2 &&
+		bytes.Equal(pv.pubKeySnap, block.PublicKey) &&
+		bytes.Equal(pv.sigSnap, block.Signature) &&
+		pv.authTupleSnap == ComputePreverifyAuthTuple(block, effectivePubWire, isPostSunset)
 }
 
-// PreverifyAccountBlock computes stateless hash, Ed25519 signature, and
-// standard unsigned PoW verdicts for block completely outside DB locks
-// (spec/02 §4.2). Safe to run concurrently across GOMAXPROCS workers.
-//
-// The caller must keep block, the slices it references (Data, PublicKey,
-// Signature, DescendantBlocks), and each descendant block (its Hash in
-// particular) unchanged for the duration of this call, and again for the
-// duration of each verification call that consults the result. The hash
-// snapshot and the verdicts are read from block at slightly different times,
-// so a write during this call can leave them disagreeing; a write during a
-// verification call can change the block after its inputs were matched
-// against the snapshot. Changes made between calls are safe: they make the
-// matching check miss, and verification recomputes the affected verdict.
+func (pv *PreverifiedBlock) matchesPoW(block *nom.AccountBlock) bool {
+	if pv == nil || block == nil ||
+		pv.Block != block ||
+		pv.BlockHash != block.Hash ||
+		pv.ValidMask&PreverifyPoW == 0 ||
+		pv.addrSnap != block.Address ||
+		pv.prevHashSnap != block.PreviousHash ||
+		pv.diffSnap != block.Difficulty ||
+		pv.nonceSnap != block.Nonce {
+		return false
+	}
+	if block.Version >= 2 {
+		return pv.versionSnap == block.Version &&
+			pv.chainIDSnap == block.ChainIdentifier &&
+			bytes.Equal(pv.equiXSnap, block.EquiXSolution)
+	}
+	return pv.versionSnap < 2
+}
+
+func isPostSunsetHybridUpgradeEscape(block *nom.AccountBlock) bool {
+	if block == nil || block.BlockType != nom.BlockTypeUserSend || block.ToAddress != types.AuthRegistryContract || len(block.Data) < 4 {
+		return false
+	}
+	var sel [4]byte
+	copy(sel[:], block.Data[:4])
+	return sel == selAuthUpgradeHybridToPureMLDSA44
+}
+
+// ComputePreverifyAuthTuple computes a collision-free length-framed SHA3-256
+// commitment over every input governing AccountBlock v2 BoundSigningDigest
+// verification (DomainAccountBlockV2, Version, BlockType, Address, ToAddress,
+// 4-byte method selector, isPostSunset, resolved effectivePubWire, Block.Hash,
+// inline Block.PublicKey, and Block.Signature; F-08).
+func ComputePreverifyAuthTuple(block *nom.AccountBlock, effectivePubWire []byte, isPostSunset bool) [32]byte {
+	var out [32]byte
+	if block == nil {
+		return out
+	}
+	h := sha3.New256()
+	var buf [16]byte
+	writeLP := func(b []byte) {
+		binary.BigEndian.PutUint32(buf[:4], uint32(len(b)))
+		_, _ = h.Write(buf[:4])
+		_, _ = h.Write(b)
+	}
+	writeLP([]byte(crypto.DomainAccountBlockV2))
+	binary.BigEndian.PutUint64(buf[:8], block.Version)
+	binary.BigEndian.PutUint64(buf[8:16], block.BlockType)
+	_, _ = h.Write(buf[:16])
+	_, _ = h.Write(block.Address[:])
+	_, _ = h.Write(block.ToAddress[:])
+	if len(block.Data) >= 4 {
+		_, _ = h.Write([]byte{1})
+		_, _ = h.Write(block.Data[:4])
+	} else {
+		_, _ = h.Write([]byte{0, 0, 0, 0, 0})
+	}
+	if isPostSunset {
+		_, _ = h.Write([]byte{1})
+	} else {
+		_, _ = h.Write([]byte{0})
+	}
+	writeLP(effectivePubWire)
+	_, _ = h.Write(block.Hash[:])
+	writeLP(block.PublicKey)
+	writeLP(block.Signature)
+	h.Sum(out[:0])
+	return out
+}
+
+// PreverifyAccountBlock computes stateless hash, signature, and PoW verdicts
+// for block completely outside DB locks (spec/02 §4.2). Safe to run concurrently
+// across GOMAXPROCS workers.
 func PreverifyAccountBlock(block *nom.AccountBlock) *PreverifiedBlock {
+	return PreverifyAccountBlockWithView(block, nil, 0, false, nil)
+}
+
+// PreverifyAccountBlockWithView computes Stage-2 parallel hash, PoW (v1 SHA3-256
+// and v2 Equi-X), and signature (v1 Ed25519 and v2 BoundSigningDigest PQ, resolving
+// cached [0x09] and AuthRegistry[0x01] keys lock-free from view and caching
+// parsed PQ verifier keys in keyCache) completely outside DB locks (F-08).
+func PreverifyAccountBlockWithView(
+	block *nom.AccountBlock,
+	view *storage.FrontierView,
+	incHeight uint64,
+	isPostSunset bool,
+	keyCache *chain.ActiveKeyCache,
+) *PreverifiedBlock {
 	if block == nil {
 		return nil
 	}
@@ -203,23 +288,67 @@ func PreverifyAccountBlock(block *nom.AccountBlock) *PreverifiedBlock {
 		BlockHash:    block.Hash,
 		pubKeySnap:   append([]byte(nil), block.PublicKey...),
 		sigSnap:      append([]byte(nil), block.Signature...),
+		versionSnap:  block.Version,
+		chainIDSnap:  block.ChainIdentifier,
 		addrSnap:     block.Address,
 		prevHashSnap: block.PreviousHash,
 		diffSnap:     block.Difficulty,
 		nonceSnap:    block.Nonce,
+		equiXSnap:    append([]byte(nil), block.EquiXSolution...),
 	}
 	if block.Hash != types.ZeroHash {
 		pv.hashSnap = newAccountBlockHashSnapshot(block)
 		pv.HashOK = block.ComputeHash() == block.Hash
 		pv.ValidMask |= PreverifyHash
 	}
-	if !types.IsEmbeddedAddress(block.Address) && len(block.PublicKey) > 0 && len(block.Signature) > 0 {
-		pv.SigOK = len(block.PublicKey) == 32 && crypto.VerifyEd25519(block.PublicKey, block.Hash[:], block.Signature)
-		pv.ValidMask |= PreverifySig
-	}
-	if !types.IsEmbeddedAddress(block.Address) && block.Difficulty > 0 && block.Difficulty < (uint64(1)<<63) {
-		pv.PoWOK = pow.CheckPoWNonce(block)
-		pv.ValidMask |= PreverifyPoW
+	if !types.IsEmbeddedAddress(block.Address) {
+		if block.Version < 2 {
+			if len(block.PublicKey) > 0 && len(block.Signature) > 0 {
+				pv.SigOK = len(block.PublicKey) == 32 && crypto.VerifyEd25519(block.PublicKey, block.Hash[:], block.Signature)
+				pv.ValidMask |= PreverifySig
+			}
+			if block.Difficulty > 0 && block.Difficulty < (uint64(1)<<63) {
+				pv.PoWOK = pow.CheckPoWNonce(block)
+				pv.ValidMask |= PreverifyPoW
+			}
+		} else {
+			if len(block.Signature) > 0 {
+				var effectivePub []byte
+				if len(block.PublicKey) > 0 {
+					effectivePub = pv.pubKeySnap
+				} else if view != nil {
+					if rec, hasRec, err := chain.ReadEffectiveAuthRecordFromReader(view, block.Address, incHeight); err == nil && hasRec && rec.HasActiveKey() {
+						effectivePub = rec.ActivePubKeyWire()
+					} else if cached, hasCached, cErr := chain.ReadCachedPublicKeyFromReader(view, block.Address); cErr == nil && hasCached {
+						effectivePub = cached
+					}
+				}
+				if len(effectivePub) > 0 {
+					var parsedKey *crypto.ParsedPQPublicKey
+					var pErr error
+					if keyCache != nil {
+						parsedKey, pErr = keyCache.GetOrParse(block.Address, effectivePub)
+					} else {
+						parsedKey, pErr = crypto.ParsePQPublicKey(effectivePub)
+					}
+					if pErr == nil && parsedKey != nil {
+						if isPostSunset && parsedKey.AlgID() == crypto.AlgHybridEdMLDSA44 && isPostSunsetHybridUpgradeEscape(block) {
+							pv.SigOK = parsedKey.VerifyHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, pv.BlockHash[:], pv.sigSnap)
+						} else {
+							pv.SigOK = parsedKey.VerifyBound(crypto.DomainAccountBlockV2, pv.BlockHash[:], pv.sigSnap)
+						}
+					} else {
+						pv.SigOK = false
+					}
+					pv.authTupleSnap = ComputePreverifyAuthTuple(block, effectivePub, isPostSunset)
+					pv.ValidMask |= PreverifyAuthSig
+				}
+			}
+			if block.Difficulty > 0 && len(pv.equiXSnap) == crypto.EquiXSolutionSize {
+				pv.PoWOK = pow.CheckEquiXPoW(block)
+				pv.ValidMask |= PreverifyPoW
+			}
+		}
 	}
 	return pv
 }
