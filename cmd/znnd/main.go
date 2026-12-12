@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/zenon-network/go-zenon/internal/common"
+	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/node"
 )
 
@@ -717,6 +718,8 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "pprof listening on http://%s/debug/pprof/\n", bound)
 		defer stopPprof()
 	}
+
+	crypto.AssertMLDSAReady()
 
 	n, err := node.New(cfg, node.Options{
 		LogWriter: stderr,

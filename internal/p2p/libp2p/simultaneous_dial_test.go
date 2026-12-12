@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"slices"
 	"sync"
 	"syscall"
@@ -22,6 +23,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/p2p"
+	"github.com/zenon-network/go-zenon/internal/p2p/libp2p/tlspq"
 )
 
 func orderedKeyPair(t *testing.T) (lowKey, highKey *p2p.PrivateKey) {
@@ -1591,6 +1593,16 @@ func TestIsSimultaneousOpenDialErrClassification(t *testing.T) {
 			want: true,
 		},
 		{
+			name: "tls-pq-client-reads-client-hello",
+			err:  wrapDialErr(errors.New("failed to negotiate security protocol: tlspq: TLS 1.3 handshake failed: tls: received unexpected handshake message of type *tls.clientHelloMsg when waiting for *tls.serverHelloMsg")),
+			want: true,
+		},
+		{
+			name: "tls-pq-other-unexpected-message",
+			err:  wrapDialErr(errors.New("failed to negotiate security protocol: tlspq: TLS 1.3 handshake failed: tls: received unexpected handshake message of type *tls.finishedMsg when waiting for *tls.serverHelloMsg")),
+			want: false,
+		},
+		{
 			name: "eof-during-security-negotiation",
 			err:  wrapDialErr(fmt.Errorf("failed to negotiate security protocol: error reading handshake message: %w", io.EOF)),
 			want: true,
@@ -1932,5 +1944,66 @@ func TestOutboundYieldsToLegacyInboundHandshake(t *testing.T) {
 		t.Fatal("sent a handshake while the legacy peer's own handshake was in flight")
 	case <-time.After(5 * time.Second):
 		t.Fatal("setupStream did not return")
+	}
+}
+
+// TestTLSPQSimultaneousOpenIsRetryable runs two TLS-PQ clients against each other
+// over one TCP connection, as a simultaneous open does. The classifier matches the
+// text of a crypto/tls error, so a Go upgrade that rewords it must fail here.
+func TestTLSPQSimultaneousOpenIsRetryable(t *testing.T) {
+	t.Parallel()
+
+	newTransport := func() (*tlspq.Transport, peer.ID) {
+		key, err := p2p.GeneratePQPrivateKey()
+		if err != nil {
+			t.Fatalf("GeneratePQPrivateKey: %v", err)
+		}
+		t.Cleanup(key.Zeroize)
+		tr, err := tlspq.NewTransport(tlspq.TransportConfig{PQKey: key, HandshakeTimeout: 10 * time.Second})
+		if err != nil {
+			t.Fatalf("NewTransport: %v", err)
+		}
+		id, err := tlspq.PeerIDFromPQNodeID(key.NodeID())
+		if err != nil {
+			t.Fatalf("PeerIDFromPQNodeID: %v", err)
+		}
+		return tr, id
+	}
+	trA, idA := newTransport()
+	trB, idB := newTransport()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+	defer ln.Close()
+	connA, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer connA.Close()
+	connB, err := ln.Accept()
+	if err != nil {
+		t.Fatalf("Accept: %v", err)
+	}
+	defer connB.Close()
+
+	errA := make(chan error, 1)
+	go func() {
+		_, err := trA.SecureOutbound(context.Background(), connA, idB)
+		errA <- err
+	}()
+	_, errB := trB.SecureOutbound(context.Background(), connB, idA)
+
+	for side, err := range map[string]error{"A": <-errA, "B": errB} {
+		if err == nil {
+			t.Fatalf("side %s: two TLS clients completed a handshake", side)
+		}
+		dialErr := fmt.Errorf("failed to dial: %w", &swarm.DialError{
+			DialErrors: []swarm.TransportError{{Cause: fmt.Errorf("failed to negotiate security protocol: %w", err)}},
+		})
+		if !isSimultaneousOpenDialErr(dialErr) {
+			t.Errorf("side %s: collision not recognised as a simultaneous open: %v", side, err)
+		}
 	}
 }

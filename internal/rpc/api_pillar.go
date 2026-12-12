@@ -19,7 +19,7 @@ import (
 )
 
 // -----------------------------------------------------------------------------
-// 4. embedded.pillar (11 Methods)
+// 4. embedded.pillar (13 Methods)
 // -----------------------------------------------------------------------------
 
 type rpcPillarStats struct {
@@ -67,6 +67,24 @@ type rpcPillarEpochHistory struct {
 type rpcPillarEpochHistoryList struct {
 	Count int64                   `json:"count"`
 	List  []rpcPillarEpochHistory `json:"list"`
+}
+
+type rpcPillarProtocolVersion struct {
+	Name             string `json:"name"`
+	MaxVersion       uint16 `json:"maxVersion"`
+	UpdatedEpoch     uint64 `json:"updatedEpoch"`
+	PrevVersion      uint16 `json:"prevVersion"`
+	PrevUpdatedEpoch uint64 `json:"prevUpdatedEpoch"`
+}
+
+type rpcPillarConsensusKeys struct {
+	Name                   string           `json:"name"`
+	ConsensusAlgId         uint8            `json:"consensusAlgId"`
+	ConsensusPubKey        B64Bytes         `json:"consensusPubKey"`
+	XmssDagRoot            NullableB64Bytes `json:"xmssDagRoot"`
+	XmssQcRoot             NullableB64Bytes `json:"xmssQcRoot"`
+	Mlkem768PubKey         NullableB64Bytes `json:"mlkem768PubKey"`
+	TransportMldsa44PubKey NullableB64Bytes `json:"transportMldsa44PubKey"`
 }
 
 type pillarRankingFlight struct {
@@ -340,6 +358,8 @@ func registerEmbeddedPillarAPI(d *Dispatcher, b *Backend) {
 	d.RegisterMethod("embedded.pillar.getDelegatedPillar", api.getDelegatedPillar)
 	d.RegisterMethod("embedded.pillar.getPillarEpochHistory", api.getPillarEpochHistory)
 	d.RegisterMethod("embedded.pillar.getPillarsHistoryByEpoch", api.getPillarsHistoryByEpoch)
+	d.RegisterMethod("embedded.pillar.getProtocolVersion", api.getProtocolVersion)
+	d.RegisterMethod("embedded.pillar.getConsensusKeys", api.getConsensusKeys)
 }
 
 func (api *pillarAPI) getDepositedQsr(_ context.Context, raw json.RawMessage) (any, error) {
@@ -702,4 +722,100 @@ func findSubkeyPrefixBytes(fullKey []byte, prefix []byte) int {
 		}
 	}
 	return off
+}
+
+func (api *pillarAPI) getProtocolVersion(_ context.Context, raw json.RawMessage) (any, error) {
+	params, err := decodeParams(raw, 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	name, err := decodeArg[string](params, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(name) > MaxPillarNameLen {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
+	}
+	ms, rel, err := requireMomentumStore(api.b)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+	vctx, err := api.b.contractVmContext(ms, types.PillarContract)
+	if err != nil {
+		return nil, err
+	}
+	pi, err := pillar.GetPillarInfo(vctx, name)
+	if errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pi == nil || !pi.IsActive() {
+		return nil, nil
+	}
+	pv, ok, err := pillar.GetPillarProtocolVersion(vctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || pv == nil {
+		return &rpcPillarProtocolVersion{Name: name}, nil
+	}
+	return &rpcPillarProtocolVersion{
+		Name:             name,
+		MaxVersion:       pv.MaxVersion,
+		UpdatedEpoch:     pv.UpdatedEpoch,
+		PrevVersion:      pv.PrevVersion,
+		PrevUpdatedEpoch: pv.PrevUpdatedEpoch,
+	}, nil
+}
+
+func (api *pillarAPI) getConsensusKeys(_ context.Context, raw json.RawMessage) (any, error) {
+	params, err := decodeParams(raw, 1, 1)
+	if err != nil {
+		return nil, err
+	}
+	name, err := decodeArg[string](params, 0)
+	if err != nil {
+		return nil, err
+	}
+	if len(name) > MaxPillarNameLen {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "pillar name exceeds 40 bytes"}
+	}
+	ms, rel, err := requireMomentumStore(api.b)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+	vctx, err := api.b.contractVmContext(ms, types.PillarContract)
+	if err != nil {
+		return nil, err
+	}
+	pi, err := pillar.GetPillarInfo(vctx, name)
+	if errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pi == nil || !pi.IsActive() {
+		return nil, nil
+	}
+	ck, ok, err := pillar.GetPillarConsensusKeys(vctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if !ok || ck == nil {
+		return nil, nil
+	}
+	return &rpcPillarConsensusKeys{
+		Name:                   name,
+		ConsensusAlgId:         ck.ConsensusAlgId,
+		ConsensusPubKey:        B64Bytes(ck.ConsensusPubKey),
+		XmssDagRoot:            NullableB64Bytes(ck.XmssDagRoot),
+		XmssQcRoot:             NullableB64Bytes(ck.XmssQcRoot),
+		Mlkem768PubKey:         NullableB64Bytes(ck.Mlkem768PubKey),
+		TransportMldsa44PubKey: NullableB64Bytes(ck.TransportMldsa44PubKey),
+	}, nil
 }

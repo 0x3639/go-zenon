@@ -10,6 +10,7 @@ import (
 	"sync"
 
 	"github.com/zenon-network/go-zenon/internal/common"
+	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/node"
 )
 
@@ -89,6 +90,8 @@ func (c *Controller) RunWithConfigJSON(configJSON string) (rc int) {
 }
 
 func (c *Controller) startWithConfig(cfg *node.Config) int {
+	crypto.AssertMLDSAReady()
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 

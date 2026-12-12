@@ -19,6 +19,7 @@ type libp2pPeer struct {
 	stream        network.Stream
 	peerID        peer.ID
 	id            p2p.NodeID
+	pqID          p2p.NodeID
 	name          string
 	remoteAddr    string
 	listenPort    uint16
@@ -53,6 +54,23 @@ func newLibp2pPeer(
 	origin string,
 	protocols []p2p.Protocol,
 ) *libp2pPeer {
+	return newLibp2pPeerWithBudget(parent, stream, pid, hs, remoteAddr, inbound, origin, protocols, libp2pReadQueueByteCap)
+}
+
+func newLibp2pPeerWithBudget(
+	parent context.Context,
+	stream network.Stream,
+	pid peer.ID,
+	hs p2p.ProtoHandshake,
+	remoteAddr string,
+	inbound bool,
+	origin string,
+	protocols []p2p.Protocol,
+	readByteCap int64,
+) *libp2pPeer {
+	if readByteCap <= 0 {
+		readByteCap = libp2pReadQueueByteCap
+	}
 	var listenPort uint16
 	if hs.ListenPort <= 0xffff {
 		listenPort = uint16(hs.ListenPort)
@@ -71,7 +89,7 @@ func newLibp2pPeer(
 		tg:         common.NewTaskGroup(parent),
 		writeCh:    make(chan p2p.Msg, libp2pWriteQueueSize),
 		readCh:     make(chan queuedReadMsg, libp2pReadQueueSize),
-		readBudget: newReadByteBudget(libp2pReadQueueByteCap),
+		readBudget: newReadByteBudget(readByteCap),
 		done:       make(chan struct{}),
 	}
 	lp.discReason.Store(uint32(p2p.DiscRequested))
@@ -87,6 +105,7 @@ func (p *libp2pPeer) Legacy() bool       { return false }
 func (p *libp2pPeer) info() p2p.PeerInfo {
 	return p2p.PeerInfo{
 		ID:         p.id,
+		PQID:       p.pqID,
 		Name:       p.name,
 		RemoteAddr: p.remoteAddr,
 		ListenPort: p.listenPort,

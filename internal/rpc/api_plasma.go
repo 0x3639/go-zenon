@@ -11,6 +11,7 @@ import (
 
 	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
+	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/pow"
 	"github.com/zenon-network/go-zenon/internal/types"
@@ -43,10 +44,14 @@ type rpcFusionEntryList struct {
 }
 
 type rpcGetRequiredPoWParam struct {
-	Address   string   `json:"address"`
-	BlockType uint64   `json:"blockType"`
-	ToAddress *string  `json:"toAddress"`
-	Data      B64Bytes `json:"data"`
+	Address      string           `json:"address"`
+	BlockType    uint64           `json:"blockType"`
+	ToAddress    *string          `json:"toAddress"`
+	Data         B64Bytes         `json:"data"`
+	Version      uint64           `json:"version,omitempty"`
+	PublicKey    NullableB64Bytes `json:"publicKey,omitempty"`
+	Signature    NullableB64Bytes `json:"signature,omitempty"`
+	ProofWitness NullableB64Bytes `json:"proofWitness,omitempty"`
 }
 
 type rpcGetRequiredPoWResponse struct {
@@ -261,10 +266,51 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 	}
 
 	probe := &nom.AccountBlock{
-		Address:   addr,
-		ToAddress: toAddr,
-		BlockType: req.BlockType,
-		Data:      []byte(req.Data),
+		Version:      req.Version,
+		Address:      addr,
+		ToAddress:    toAddr,
+		BlockType:    req.BlockType,
+		Data:         []byte(req.Data),
+		PublicKey:    []byte(req.PublicKey),
+		Signature:    []byte(req.Signature),
+		ProofWitness: []byte(req.ProofWitness),
+	}
+	if probe.Version >= 2 && len(probe.Signature) == 0 {
+		var (
+			algID   uint8
+			haveAlg bool
+		)
+		if len(probe.PublicKey) > 0 {
+			algID = probe.PublicKey[0]
+			haveAlg = true
+		} else if addr != types.ZeroAddress {
+			var nextIncH uint64 = 2
+			if f := vctx.FrontierMomentum(); f != nil && f.Height >= 1 {
+				nextIncH = f.Height + 1
+			}
+			if effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH); rErr == nil && hasAuth && effRec.HasActiveKey() {
+				algID = effRec.ActiveAlgId
+				haveAlg = true
+			} else if cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
+				algID = cachedPK[0]
+				haveAlg = true
+			} else if api.b != nil && api.b.AccountPool != nil {
+				if frontAS, relAS := api.b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
+					if cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
+						algID = cachedPK[0]
+						haveAlg = true
+					}
+					relAS()
+				}
+			}
+		}
+		if haveAlg {
+			if wantSigLen, ok := crypto.ExpectedWireSigSize(algID); ok {
+				dummySig := make([]byte, wantSigLen)
+				dummySig[0] = algID
+				probe.Signature = dummySig
+			}
+		}
 	}
 	basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, ms.SporkMask())
 	if err != nil {

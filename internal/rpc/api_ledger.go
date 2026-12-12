@@ -2,6 +2,7 @@ package rpc
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,12 +17,40 @@ import (
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/pow"
+	"github.com/zenon-network/go-zenon/internal/storage/smt"
 	"github.com/zenon-network/go-zenon/internal/types"
 	"github.com/zenon-network/go-zenon/internal/vm/contracts/token"
 	"github.com/zenon-network/go-zenon/internal/vm/supervisor"
 	"github.com/zenon-network/go-zenon/internal/vm/verifier"
 	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
 )
+
+const maxStateProofLogicalKeyHexLen = 8192
+
+type rpcStateProof struct {
+	Height       uint64           `json:"height"`
+	MomentumHash string           `json:"momentumHash"`
+	StateRoot    string           `json:"stateRoot"`
+	Key          string           `json:"key"`
+	Value        NullableB64Bytes `json:"value"`
+	Proof        B64Bytes         `json:"proof"`
+	Exists       bool             `json:"exists"`
+}
+
+func parseLogicalKeyHexArg(rawHex string) ([]byte, error) {
+	s := strings.TrimSpace(rawHex)
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		s = s[2:]
+	}
+	if len(s) == 0 || len(s)%2 != 0 || len(s) > maxStateProofLogicalKeyHexLen {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: logical key must be a non-empty even-length hex string <= 4096 bytes"}
+	}
+	decoded, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: fmt.Sprintf("invalid argument 0: %v", err)}
+	}
+	return decoded, nil
+}
 
 func resolveExpectedChainID(b *Backend) uint64 {
 	if b == nil {
@@ -370,6 +399,7 @@ func (c *oversizedMomentumCache) getOrScan(
 
 func encodeDetailedMomentum(
 	ctx context.Context,
+	b *Backend,
 	ms *chain.MomentumStore,
 	fmtCache *accountBlockFormatCache,
 	m *nom.Momentum,
@@ -383,7 +413,7 @@ func encodeDetailedMomentum(
 	if ctx != nil && ctx.Err() != nil {
 		return rpcDetailedMomentumRaw{}, 0, false, ctx.Err()
 	}
-	momJSON, err := json.Marshal(ToRPCMomentum(m))
+	momJSON, err := json.Marshal(b.toRPCMomentum(ms, m))
 	if err != nil {
 		return rpcDetailedMomentumRaw{}, 0, false, err
 	}
@@ -646,6 +676,7 @@ func registerLedgerAPI(d *Dispatcher, b *Backend, subs *SubscriptionManager, opt
 	d.RegisterMethod("ledger.getDetailedMomentumsByHeight", api.getDetailedMomentumsByHeight)
 	d.RegisterMethod("ledger.subscribe", api.subscribe)
 	d.RegisterMethod("ledger.unsubscribe", api.unsubscribe)
+	d.RegisterMethod("ledger.getStateProof", api.getStateProof)
 }
 
 // 1. ledger.string([]) -> "LedgerApi"
@@ -1159,7 +1190,7 @@ func (api *ledgerAPI) getFrontierMomentum(_ context.Context, raw json.RawMessage
 	if err != nil {
 		return nil, err
 	}
-	return ToRPCMomentum(m), nil
+	return api.b.toRPCMomentum(ms, m), nil
 }
 
 // 11. ledger.getMomentumBeforeTime([timestamp: int64]) -> strictly < timestamp | null
@@ -1190,7 +1221,7 @@ func (api *ledgerAPI) getMomentumBeforeTime(_ context.Context, raw json.RawMessa
 	if m == nil || int64(m.TimestampUnix) >= ts {
 		return nil, nil
 	}
-	return ToRPCMomentum(m), nil
+	return api.b.toRPCMomentum(ms, m), nil
 }
 
 // 12. ledger.getMomentumByHash([hash]) -> canonical only | null
@@ -1216,7 +1247,7 @@ func (api *ledgerAPI) getMomentumByHash(_ context.Context, raw json.RawMessage) 
 	if m == nil {
 		return nil, nil
 	}
-	return ToRPCMomentum(m), nil
+	return api.b.toRPCMomentum(ms, m), nil
 }
 
 // 13. ledger.getMomentumsByHeight([height, count]) -> height>=1, count<=1024, ascending
@@ -1261,7 +1292,7 @@ func (api *ledgerAPI) getMomentumsByHeight(ctx context.Context, raw json.RawMess
 		if m == nil {
 			break
 		}
-		list = append(list, ToRPCMomentum(m))
+		list = append(list, api.b.toRPCMomentum(ms, m))
 	}
 	return RPCMomentumList{
 		List:  list,
@@ -1310,7 +1341,7 @@ func (api *ledgerAPI) getMomentumsByPage(ctx context.Context, raw json.RawMessag
 		if m == nil {
 			break
 		}
-		list = append(list, ToRPCMomentum(m))
+		list = append(list, api.b.toRPCMomentum(ms, m))
 	}
 	return RPCMomentumList{
 		List:  list,
@@ -1375,7 +1406,7 @@ func (api *ledgerAPI) getDetailedMomentumsByHeight(ctx context.Context, raw json
 		// keyed by canonical (m.Height, m.Hash) so a cold 256-concurrent burst
 		// scans an oversized momentum only once.
 		item, itemSize, oversized, reusable, err := api.oversizedMomCache.getOrScan(ctx, m, frontier, func() (rpcDetailedMomentumRaw, int, bool, error) {
-			return encodeDetailedMomentum(ctx, ms, fmtCache, m, detailedMomentumEnvelopeOverhead)
+			return encodeDetailedMomentum(ctx, api.b, ms, fmtCache, m, detailedMomentumEnvelopeOverhead)
 		})
 		if err != nil {
 			return nil, err
@@ -1392,7 +1423,7 @@ func (api *ledgerAPI) getDetailedMomentumsByHeight(ctx context.Context, raw json
 		}
 		if !reusable {
 			var exceeded bool
-			item, itemSize, exceeded, err = encodeDetailedMomentum(ctx, ms, fmtCache, m, usedBytes+listComma)
+			item, itemSize, exceeded, err = encodeDetailedMomentum(ctx, api.b, ms, fmtCache, m, usedBytes+listComma)
 			if err != nil {
 				return nil, err
 			}
@@ -1481,4 +1512,85 @@ func (api *ledgerAPI) unsubscribe(ctx context.Context, raw json.RawMessage) (any
 		return nil, &RPCError{Code: ErrCodeDefault, Message: "subscription not found"}
 	}
 	return true, nil
+}
+
+// 18. ledger.getStateProof([logicalKeyHex, optionalHeight]) -> smt-v1 compact inclusion/non-inclusion proof
+func (api *ledgerAPI) getStateProof(ctx context.Context, raw json.RawMessage) (any, error) {
+	params, err := decodeParams(raw, 1, 2)
+	if err != nil {
+		return nil, err
+	}
+	keyHex, err := decodeArg[string](params, 0)
+	if err != nil {
+		return nil, err
+	}
+	var targetHeight uint64
+	if len(params) == 2 {
+		targetHeight, err = decodeArg[uint64](params, 1)
+		if err != nil {
+			return nil, err
+		}
+	}
+	logicalKey, err := parseLogicalKeyHexArg(keyHex)
+	if err != nil {
+		return nil, err
+	}
+	if !smt.IsSMTV1CommittedKey(logicalKey) {
+		return nil, &RPCError{Code: ErrCodeInvalidParams, Message: "invalid argument 0: key is excluded from smt-v1 live mutable state commitment"}
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+
+	ms, rel, err := requireMomentumStore(api.b)
+	if err != nil {
+		return nil, err
+	}
+	defer rel()
+
+	var hdr *nom.Momentum
+	if targetHeight == 0 {
+		hdr, err = ms.FrontierHeader()
+	} else {
+		hdr, err = ms.HeaderByHeight(targetHeight)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if hdr == nil {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "momentum not found"}
+	}
+	if hdr.Version < 3 {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: fmt.Sprintf("smt-v1 stateRoot is not active at momentum height %d", hdr.Height)}
+	}
+
+	tree := ms.StateTree()
+	if tree == nil && api.b != nil && api.b.MomentumPool != nil {
+		tree = api.b.MomentumPool.StateTree()
+	}
+	if tree == nil {
+		return nil, &RPCError{Code: ErrCodeDefault, Message: "smt-v1 state tree unavailable"}
+	}
+
+	proof, val, included, err := tree.ProveAtRoot(hdr.StateRoot, logicalKey)
+	if err != nil {
+		return nil, err
+	}
+	rawProof, err := smt.EncodeSMTProof(proof)
+	if err != nil {
+		return nil, err
+	}
+	var valOut NullableB64Bytes
+	if included {
+		valOut = NullableB64Bytes(val)
+	}
+	return &rpcStateProof{
+		Height:       hdr.Height,
+		MomentumHash: hdr.Hash.String(),
+		StateRoot:    hdr.StateRoot.String(),
+		Key:          "0x" + hex.EncodeToString(logicalKey),
+		Value:        valOut,
+		Proof:        B64Bytes(rawProof),
+		Exists:       included,
+	}, nil
 }
