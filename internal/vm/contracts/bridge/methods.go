@@ -67,6 +67,11 @@ func (m *WrapTokenMethod) ValidateSendBlock(block *nom.AccountBlock) error {
 }
 
 func (m *WrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	p, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
@@ -204,6 +209,11 @@ func (m *UpdateWrapRequestMethod) ValidateSendBlock(block *nom.AccountBlock) err
 }
 
 func (m *UpdateWrapRequestMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	p, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
@@ -319,6 +329,11 @@ func (m *UnwrapTokenMethod) ValidateSendBlock(block *nom.AccountBlock) error {
 }
 
 func (m *UnwrapTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	p, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
@@ -512,6 +527,11 @@ func (m *RedeemMethod) ValidateSendBlock(block *nom.AccountBlock) error {
 }
 
 func (m *RedeemMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sunset, err := abi_common.IsLegacyCryptoSunsetAtInclusion(ctx, m.params); err != nil {
+		return nil, err
+	} else if sunset {
+		return nil, vmerr.ErrABLegacyCryptoDisabled
+	}
 	p, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err

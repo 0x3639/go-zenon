@@ -370,7 +370,7 @@ func AlphanetParams() *ProtocolParams {
 			{Name: "PQAccountsSpork", ID: pqAccountsID},
 			{Name: "LegacyCryptoSunsetSpork", ID: legacySunsetID},
 		},
-		Phase1ASporksEnabled:      false,
+		Phase1ASporksEnabled:      false, // Alphanet enables these in the release that schedules them.
 		AcceleratorSporkID:        accelID,
 		HtlcSporkID:               htlcID,
 		PtlcSporkID:               ptlcID,

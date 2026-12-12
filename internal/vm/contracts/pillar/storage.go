@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/zenon-network/go-zenon/internal/chain"
@@ -33,26 +35,35 @@ const (
 //   - 0x05 pillarEpochHistory uses LITTLE-ENDIAN uint64 epoch + raw unhashed name.
 //   - 0x06 pillarEpochTerms   uses BIG-ENDIAN    uint64 effectiveEpoch + SHA3_256(name).
 const (
-	PrefixPillarInfo          byte = 0x01 // [0x01] || SHA3_256(name)[32] (33B)
-	PrefixProducingPillarName byte = 0x02 // [0x02] || producingAddr[20] (21B, never deleted)
-	PrefixLegacyPillarEntry   byte = 0x03 // [0x03] || keyIdHash[32] (33B, deleted when 0)
-	PrefixDelegationInfo      byte = 0x04 // [0x04] || backerAddr[20] (21B, deleted on Undelegate)
-	PrefixPillarEpochHistory  byte = 0x05 // [0x05] || le_u64(epoch) || raw_bytes(name)
-	PrefixPillarEpochTerms    byte = 0x06 // [0x06] || SHA3_256(name)[32] || be_u64(effectiveEpoch) (41B)
+	PrefixPillarInfo            byte = 0x01 // [0x01] || SHA3_256(name)[32] (33B)
+	PrefixProducingPillarName   byte = 0x02 // [0x02] || producingAddr[20] (21B, never deleted)
+	PrefixLegacyPillarEntry     byte = 0x03 // [0x03] || keyIdHash[32] (33B, deleted when 0)
+	PrefixDelegationInfo        byte = 0x04 // [0x04] || backerAddr[20] (21B, deleted on Undelegate)
+	PrefixPillarEpochHistory    byte = 0x05 // [0x05] || le_u64(epoch) || raw_bytes(name)
+	PrefixPillarEpochTerms      byte = 0x06 // [0x06] || SHA3_256(name)[32] || be_u64(effectiveEpoch) (41B)
+	PrefixStakePillarName       byte = 0x07 // [0x07] || stakeAddr[20] (21B, Spork #9+ D-0 uniqueness)
+	PrefixPillarProtocolVersion byte = 0x08 // [0x08] || SHA3_256(name)[32] (33B, Spork #9+ D-2 readiness)
+	PrefixPillarConsensusKeys   byte = 0x09 // [0x09] || SHA3_256(name)[32] (33B, Spork #9+ D-2 Phase 1B keys)
+
+	// DomainPillarConsensusKeysV1 is the BoundSigningDigest & PoP domain context for SetConsensusKeys (D-2).
+	DomainPillarConsensusKeysV1 = "zenon-pillar-keys:v1"
 )
 
-// Canonical 4-byte FIPS-202 SHA3-256 method selectors for PillarContract (spec/06 §3.1).
+// Canonical 4-byte FIPS-202 SHA3-256 method selectors for PillarContract (spec/06 §3.1, ZNN-IMP-PQ-V1 D-0/D-2).
 var (
-	SelectorRegister       = [4]byte{0x64, 0x4d, 0xe9, 0x27} // Register(string,address,address,uint8,uint8)
-	SelectorRegisterLegacy = [4]byte{0xe4, 0x58, 0x82, 0x07} // RegisterLegacy(string,address,address,uint8,uint8,string,string)
-	SelectorUpdatePillar   = [4]byte{0xde, 0x0a, 0xe3, 0x4b} // UpdatePillar(string,address,address,uint8,uint8)
-	SelectorRevoke         = [4]byte{0x95, 0x63, 0x13, 0x06} // Revoke(string)
-	SelectorDelegate       = [4]byte{0x7c, 0x2d, 0x5d, 0x6e} // Delegate(string)
-	SelectorUndelegate     = [4]byte{0x7e, 0x89, 0x52, 0xc8} // Undelegate()
-	SelectorDepositQsr     = abi_common.SelectorDepositQsr   // 0xd49577f4
-	SelectorWithdrawQsr    = abi_common.SelectorWithdrawQsr  // 0xb3d658fd
-	SelectorCollectReward  = abi_common.SelectorCollectReward
-	SelectorUpdate         = abi_common.SelectorUpdate
+	SelectorRegister              = [4]byte{0x64, 0x4d, 0xe9, 0x27} // Register(string,address,address,uint8,uint8)
+	SelectorRegisterLegacy        = [4]byte{0xe4, 0x58, 0x82, 0x07} // RegisterLegacy(string,address,address,uint8,uint8,string,string)
+	SelectorUpdatePillar          = [4]byte{0xde, 0x0a, 0xe3, 0x4b} // UpdatePillar(string,address,address,uint8,uint8)
+	SelectorRevoke                = [4]byte{0x95, 0x63, 0x13, 0x06} // Revoke(string)
+	SelectorDelegate              = [4]byte{0x7c, 0x2d, 0x5d, 0x6e} // Delegate(string)
+	SelectorUndelegate            = [4]byte{0x7e, 0x89, 0x52, 0xc8} // Undelegate()
+	SelectorDepositQsr            = abi_common.SelectorDepositQsr   // 0xd49577f4
+	SelectorWithdrawQsr           = abi_common.SelectorWithdrawQsr  // 0xb3d658fd
+	SelectorCollectReward         = abi_common.SelectorCollectReward
+	SelectorUpdate                = abi_common.SelectorUpdate
+	SelectorSetMaxProtocolVersion = [4]byte{0xc8, 0x07, 0xdc, 0x32} // SetMaxProtocolVersion(uint16) (Spork #9+)
+	SelectorSetConsensusKeys      = [4]byte{0xeb, 0xbc, 0xd5, 0x86} // SetConsensusKeys(uint8,bytes,bytes,bytes,bytes,bytes,bytes) (Spork #9+)
+	SelectorTransferStakeAddress  = [4]byte{0x64, 0x1e, 0x59, 0x45} // TransferStakeAddress(string,address) (Spork #9+)
 )
 
 const (
@@ -97,6 +108,22 @@ const pillarABISchemaJSON = `[
 	{"type":"function","name":"WithdrawQsr","inputs":[]},
 	{"type":"function","name":"CollectReward","inputs":[]},
 	{"type":"function","name":"Update","inputs":[]},
+	{"type":"function","name":"SetMaxProtocolVersion","inputs":[
+		{"name":"maxVersion","type":"uint16"}
+	]},
+	{"type":"function","name":"SetConsensusKeys","inputs":[
+		{"name":"consensusAlgId","type":"uint8"},
+		{"name":"consensusPubKey","type":"bytes"},
+		{"name":"xmssDagRoot","type":"bytes"},
+		{"name":"xmssQcRoot","type":"bytes"},
+		{"name":"mlkem768PubKey","type":"bytes"},
+		{"name":"transportMldsa44PubKey","type":"bytes"},
+		{"name":"popSignature","type":"bytes"}
+	]},
+	{"type":"function","name":"TransferStakeAddress","inputs":[
+		{"name":"name","type":"string"},
+		{"name":"newStakeAddress","type":"address"}
+	]},
 	{"type":"variable","name":"pillarInfo","inputs":[
 		{"name":"name","type":"string"},
 		{"name":"blockProducingAddress","type":"address"},
@@ -128,6 +155,23 @@ const pillarABISchemaJSON = `[
 	{"type":"variable","name":"pillarEpochTerms","inputs":[
 		{"name":"giveBlockRewardPercentage","type":"uint8"},
 		{"name":"giveDelegateRewardPercentage","type":"uint8"}
+	]},
+	{"type":"variable","name":"stakePillarName","inputs":[
+		{"name":"name","type":"string"}
+	]},
+	{"type":"variable","name":"pillarProtocolVersion","inputs":[
+		{"name":"maxVersion","type":"uint16"},
+		{"name":"updatedEpoch","type":"uint64"},
+		{"name":"prevVersion","type":"uint16"},
+		{"name":"prevUpdatedEpoch","type":"uint64"}
+	]},
+	{"type":"variable","name":"pillarConsensusKeys","inputs":[
+		{"name":"consensusAlgId","type":"uint8"},
+		{"name":"consensusPubKey","type":"bytes"},
+		{"name":"xmssDagRoot","type":"bytes"},
+		{"name":"xmssQcRoot","type":"bytes"},
+		{"name":"mlkem768PubKey","type":"bytes"},
+		{"name":"transportMldsa44PubKey","type":"bytes"}
 	]}
 ]`
 
@@ -213,6 +257,32 @@ func PillarEpochTermsKey(name string, effectiveEpoch uint64) [1 + types.HashSize
 	return k
 }
 
+// StakePillarNameKey builds [0x07] || stakeAddr[20] (21 bytes, Spork #9+ D-0).
+func StakePillarNameKey(stakeAddr types.Address) [1 + types.AddressSize]byte {
+	var k [1 + types.AddressSize]byte
+	k[0] = PrefixStakePillarName
+	copy(k[1:], stakeAddr[:])
+	return k
+}
+
+// PillarProtocolVersionKey builds [0x08] || SHA3_256(name)[32] (33 bytes, Spork #9+ D-2).
+func PillarProtocolVersionKey(name string) [1 + types.HashSize]byte {
+	var k [1 + types.HashSize]byte
+	k[0] = PrefixPillarProtocolVersion
+	h := crypto.SHA3256([]byte(name))
+	copy(k[1:], h[:])
+	return k
+}
+
+// PillarConsensusKeysKey builds [0x09] || SHA3_256(name)[32] (33 bytes, Spork #9+ D-2).
+func PillarConsensusKeysKey(name string) [1 + types.HashSize]byte {
+	var k [1 + types.HashSize]byte
+	k[0] = PrefixPillarConsensusKeys
+	h := crypto.SHA3256([]byte(name))
+	copy(k[1:], h[:])
+	return k
+}
+
 // -----------------------------------------------------------------------------
 // Typed Storage Records & CRUD Helpers (spec/06 §3.1)
 // -----------------------------------------------------------------------------
@@ -261,6 +331,51 @@ type PillarEpochTerms struct {
 	EffectiveEpoch               uint64
 	GiveBlockRewardPercentage    uint8
 	GiveDelegateRewardPercentage uint8
+}
+
+// PillarProtocolVersion represents [0x08] || SHA3_256(name) ->
+// pillarProtocolVersion(uint16 maxVersion, uint64 updatedEpoch, uint16 prevVersion, uint64 prevUpdatedEpoch).
+type PillarProtocolVersion struct {
+	Name             string
+	MaxVersion       uint16
+	UpdatedEpoch     uint64
+	PrevVersion      uint16
+	PrevUpdatedEpoch uint64
+}
+
+// IsReadyForVersion reports whether this Pillar has continuously advertised a
+// protocol version >= reqVer across at least reqEpochs FULL completed epochs prior
+// to curEpoch (including monotonic upgrades from PrevVersion >= reqVer to an
+// even higher MaxVersion, D-2). Because an attestation lands partway through
+// UpdatedEpoch, reqEpochs full completed epochs [curEpoch-reqEpochs .. curEpoch-1]
+// require curEpoch > reqEpochs and UpdatedEpoch < curEpoch-reqEpochs.
+func (pv *PillarProtocolVersion) IsReadyForVersion(reqVer uint16, curEpoch, reqEpochs uint64) bool {
+	if pv == nil || reqVer == 0 || pv.MaxVersion < reqVer {
+		return false
+	}
+	if reqEpochs == 0 {
+		return true
+	}
+	if curEpoch <= reqEpochs {
+		return false
+	}
+	cutoff := curEpoch - reqEpochs
+	if pv.UpdatedEpoch < cutoff {
+		return true
+	}
+	return pv.PrevVersion >= reqVer && pv.PrevUpdatedEpoch < cutoff
+}
+
+// PillarConsensusKeys represents [0x09] || SHA3_256(name) ->
+// pillarConsensusKeys(uint8,bytes,bytes,bytes,bytes,bytes) (D-2 Phase 1B shadow mesh pre-registration).
+type PillarConsensusKeys struct {
+	Name                   string
+	ConsensusAlgId         uint8
+	ConsensusPubKey        []byte
+	XmssDagRoot            []byte
+	XmssQcRoot             []byte
+	Mlkem768PubKey         []byte
+	TransportMldsa44PubKey []byte
 }
 
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
@@ -554,6 +669,219 @@ func SavePillarEpochTerms(ctx abi_common.VmContext, t *PillarEpochTerms) error {
 func DeletePillarEpochTerms(ctx abi_common.VmContext, name string, effectiveEpoch uint64) error {
 	k := PillarEpochTermsKey(name, effectiveEpoch)
 	return ctx.DeleteStorage(k[:])
+}
+
+// GetStakePillarName loads [0x07] || stakeAddr, returning ("", false, nil) if absent.
+func GetStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address) (string, bool, error) {
+	k := StakePillarNameKey(stakeAddr)
+	raw, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return "", false, err
+	}
+	var name string
+	if err := ABI().UnpackVariable(&name, "stakePillarName", raw); err != nil {
+		return "", false, err
+	}
+	return name, true, nil
+}
+
+// SaveStakePillarName writes [0x07] || stakeAddr -> stakePillarName(name).
+func SaveStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address, name string) error {
+	packed, err := ABI().PackVariable("stakePillarName", name)
+	if err != nil {
+		return err
+	}
+	k := StakePillarNameKey(stakeAddr)
+	return ctx.SetStorage(k[:], packed)
+}
+
+// DeleteStakePillarName deletes [0x07] || stakeAddr when present (no-op if absent).
+func DeleteStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address) error {
+	k := StakePillarNameKey(stakeAddr)
+	_, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return err
+	}
+	return ctx.DeleteStorage(k[:])
+}
+
+// GetPillarProtocolVersion loads [0x08] || SHA3_256(name), returning (nil, false, nil) if absent.
+func GetPillarProtocolVersion(ctx abi_common.VmContext, name string) (*PillarProtocolVersion, bool, error) {
+	k := PillarProtocolVersionKey(name)
+	raw, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	pv := &PillarProtocolVersion{Name: name}
+	if err := ABI().UnpackVariable(pv, "pillarProtocolVersion", raw); err != nil {
+		return nil, false, err
+	}
+	return pv, true, nil
+}
+
+// GetPillarProtocolVersionFromStore loads [0x08] || SHA3_256(name) from a MomentumStore.
+func GetPillarProtocolVersionFromStore(ms *chain.MomentumStore, name string) (*PillarProtocolVersion, bool, error) {
+	if ms == nil {
+		return nil, false, nil
+	}
+	k := PillarProtocolVersionKey(name)
+	raw, ok, err := ms.GetAccountStore(types.PillarContract).GetStorage(k[:])
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, false, err
+	}
+	pv := &PillarProtocolVersion{Name: name}
+	if err := ABI().UnpackVariable(pv, "pillarProtocolVersion", raw); err != nil {
+		return nil, false, err
+	}
+	return pv, true, nil
+}
+
+// SavePillarProtocolVersion writes [0x08] || SHA3_256(pv.Name).
+func SavePillarProtocolVersion(ctx abi_common.VmContext, pv *PillarProtocolVersion) error {
+	packed, err := ABI().PackVariable(
+		"pillarProtocolVersion",
+		pv.MaxVersion,
+		pv.UpdatedEpoch,
+		pv.PrevVersion,
+		pv.PrevUpdatedEpoch,
+	)
+	if err != nil {
+		return err
+	}
+	k := PillarProtocolVersionKey(pv.Name)
+	return ctx.SetStorage(k[:], packed)
+}
+
+// DeletePillarProtocolVersion deletes [0x08] || SHA3_256(name) when present.
+func DeletePillarProtocolVersion(ctx abi_common.VmContext, name string) error {
+	k := PillarProtocolVersionKey(name)
+	_, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return err
+	}
+	return ctx.DeleteStorage(k[:])
+}
+
+// GetPillarConsensusKeys loads [0x09] || SHA3_256(name), returning (nil, false, nil) if absent.
+func GetPillarConsensusKeys(ctx abi_common.VmContext, name string) (*PillarConsensusKeys, bool, error) {
+	k := PillarConsensusKeysKey(name)
+	raw, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return nil, false, err
+	}
+	ck := &PillarConsensusKeys{Name: name}
+	if err := ABI().UnpackVariable(ck, "pillarConsensusKeys", raw); err != nil {
+		return nil, false, err
+	}
+	return ck, true, nil
+}
+
+// GetPillarConsensusKeysFromStore loads [0x09] || SHA3_256(name) from a MomentumStore.
+func GetPillarConsensusKeysFromStore(ms *chain.MomentumStore, name string) (*PillarConsensusKeys, bool, error) {
+	if ms == nil {
+		return nil, false, nil
+	}
+	k := PillarConsensusKeysKey(name)
+	raw, ok, err := ms.GetAccountStore(types.PillarContract).GetStorage(k[:])
+	if err != nil || !ok || len(raw) == 0 {
+		return nil, false, err
+	}
+	ck := &PillarConsensusKeys{Name: name}
+	if err := ABI().UnpackVariable(ck, "pillarConsensusKeys", raw); err != nil {
+		return nil, false, err
+	}
+	return ck, true, nil
+}
+
+// SavePillarConsensusKeys writes [0x09] || SHA3_256(ck.Name).
+func SavePillarConsensusKeys(ctx abi_common.VmContext, ck *PillarConsensusKeys) error {
+	packed, err := ABI().PackVariable(
+		"pillarConsensusKeys",
+		ck.ConsensusAlgId,
+		ck.ConsensusPubKey,
+		ck.XmssDagRoot,
+		ck.XmssQcRoot,
+		ck.Mlkem768PubKey,
+		ck.TransportMldsa44PubKey,
+	)
+	if err != nil {
+		return err
+	}
+	k := PillarConsensusKeysKey(ck.Name)
+	return ctx.SetStorage(k[:], packed)
+}
+
+// DeletePillarConsensusKeys deletes [0x09] || SHA3_256(name) when present.
+func DeletePillarConsensusKeys(ctx abi_common.VmContext, name string) error {
+	k := PillarConsensusKeysKey(name)
+	_, ok, err := getRaw(ctx, k[:])
+	if err != nil || !ok {
+		return err
+	}
+	return ctx.DeleteStorage(k[:])
+}
+
+// listActivePillarsByName returns the active pillars sorted ascending by Name,
+// for callers whose stored result depends on the order (ListActivePillars itself
+// yields ascending SHA3_256(name) KV key order).
+func listActivePillarsByName(ctx abi_common.VmContext) ([]*PillarInfo, error) {
+	active, err := ListActivePillars(ctx)
+	if err != nil {
+		return nil, err
+	}
+	slices.SortFunc(active, func(a, b *PillarInfo) int { return strings.Compare(a.Name, b.Name) })
+	return active, nil
+}
+
+// checkStakeAddressUniqueness enforces D-0 (1 StakeAddress = at most 1 active Pillar,
+// and no cross-Pillar collision between StakeAddress and BlockProducingAddress) across
+// both post-Spork-#9 [0x07] entries and pre-Spork-#9 active [0x01] PillarInfo records.
+func checkStakeAddressUniqueness(
+	ctx abi_common.VmContext,
+	stakeAddr types.Address,
+	producerAddr types.Address,
+	excludeName string,
+) error {
+	if mappedName, ok, err := GetStakePillarName(ctx, stakeAddr); err != nil {
+		return err
+	} else if ok && mappedName != excludeName {
+		if existing, gErr := GetPillarInfo(ctx, mappedName); gErr == nil && existing.IsActive() && existing.StakeAddress == stakeAddr {
+			return vmerr.ErrNotUnique
+		}
+	}
+	active, err := ListActivePillars(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range active {
+		if p.Name == excludeName {
+			continue
+		}
+		if p.StakeAddress == stakeAddr || p.BlockProducingAddress == stakeAddr {
+			return vmerr.ErrNotUnique
+		}
+		if producerAddr != types.ZeroAddress && p.StakeAddress == producerAddr {
+			return vmerr.ErrNotUnique
+		}
+	}
+	return nil
+}
+
+// syncStakePillarIndexAfterRelease updates or clears [0x07] || oldStake after a
+// Pillar is revoked or transferred off oldStake (handling legacy pre-Spork-#9
+// multi-Pillar owners deterministically by pointing [0x07] to the lexicographically
+// first remaining active Pillar on oldStake, or deleting [0x07] when zero remain).
+func syncStakePillarIndexAfterRelease(ctx abi_common.VmContext, oldStake types.Address, releasedName string) error {
+	active, err := listActivePillarsByName(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range active {
+		if p.Name != releasedName && p.StakeAddress == oldStake {
+			return SaveStakePillarName(ctx, oldStake, p.Name)
+		}
+	}
+	return DeleteStakePillarName(ctx, oldStake)
 }
 
 // -----------------------------------------------------------------------------

@@ -1160,7 +1160,7 @@ func TestPhase1AParamsDefaultsValidationAndSporkMask64(t *testing.T) {
 		t.Fatalf("MomentumVersionV3 = %d, want 3", p.MomentumVersionV3())
 	}
 	if p.Phase1ASporksEnabled() {
-		t.Fatal("Phase1ASporksEnabled must default to false until PR-PQ-06 lands all enforcement hooks")
+		t.Fatal("Phase1ASporksEnabled must stay false on Alphanet until a release schedules the PQ sporks")
 	}
 	if p.EffectiveMaxProtocolVersion() != ProtocolVersionPhase10 {
 		t.Fatalf("EffectiveMaxProtocolVersion(disabled) = %d, want %d", p.EffectiveMaxProtocolVersion(), ProtocolVersionPhase10)
