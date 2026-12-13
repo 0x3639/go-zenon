@@ -138,11 +138,11 @@ func (s *sha3CounterSponge) finalize() ([32]byte, bool) {
 
 func (s *sha3CounterSponge) absorbBlock(block []byte) bool {
 	if s.permCount != nil {
-		*s.permCount++
-		if s.maxPerms > 0 && *s.permCount > s.maxPerms {
+		if s.maxPerms > 0 && *s.permCount >= s.maxPerms {
 			s.exceeded = true
 			return false
 		}
+		*s.permCount++
 	}
 	_ = block[SHA3256RateBytes-1]
 	s.a[0] ^= binary.LittleEndian.Uint64(block[0:8])

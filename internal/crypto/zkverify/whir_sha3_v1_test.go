@@ -7,8 +7,10 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"math"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -487,4 +489,162 @@ func FuzzVerifyWHIRStarkV1(f *testing.F) {
 		var arena [VerifierArenaBytes]byte
 		_ = VerifyWHIRStarkV1(&arena, commit, digest, data)
 	})
+}
+
+func assertPanics(t *testing.T, label string, fn func()) {
+	t.Helper()
+	defer func() {
+		if r := recover(); r == nil {
+			t.Fatalf("expected panic for %s", label)
+		}
+	}()
+	fn()
+}
+
+func TestAuditHardeningInvariants(t *testing.T) {
+	// 1. sha3CounterSponge must not count a refused permutation against permCount.
+	permCount := 0
+	sp := newSHA3CounterSponge(&permCount, 1)
+	var twoBlocks [SHA3256RateBytes + 16]byte
+	if !sp.write(twoBlocks[:]) {
+		t.Fatal("expected first rate block to succeed under maxPerms=1")
+	}
+	if permCount != 1 {
+		t.Fatalf("permCount after 1 block = %d, want 1", permCount)
+	}
+	if _, ok := sp.finalize(); ok {
+		t.Fatal("expected finalize() second permutation to fail under maxPerms=1")
+	}
+	if permCount != 1 {
+		t.Fatalf("permCount after refused finalize = %d, want 1 (refused permutation must not increment)", permCount)
+	}
+
+	// 2. CosetLDEBase / CosetLDEExt two-adicity bound, math.MaxInt overflow, and partial slice-overlap rejection.
+	baseBuf := []Elem{1, 2, 3, 4}
+	if CosetLDEBase(baseBuf, KoalaBearCosetShift, KoalaBearTwoAdicity, make([]Elem, 4)) {
+		t.Fatal("expected CosetLDEBase to reject logM > KoalaBearTwoAdicity")
+	}
+	if CosetLDEBase(baseBuf, KoalaBearCosetShift, math.MaxInt, make([]Elem, 4)) {
+		t.Fatal("expected CosetLDEBase to reject logBlowup == math.MaxInt without overflowing")
+	}
+	if CosetLDEBase(baseBuf, KoalaBearCosetShift, 0, baseBuf) {
+		t.Fatal("expected CosetLDEBase to reject aliasing out == coeffs")
+	}
+	baseOverlap := make([]Elem, 12)
+	if CosetLDEBase(baseOverlap[2:6], KoalaBearCosetShift, 1, baseOverlap[0:8]) {
+		t.Fatal("expected CosetLDEBase to reject partial slice overlap")
+	}
+	extBuf := []ExtElem{{1}, {2}, {3}, {4}}
+	if CosetLDEExt(extBuf, KoalaBearCosetShift, KoalaBearTwoAdicity, make([]ExtElem, 4)) {
+		t.Fatal("expected CosetLDEExt to reject logM > KoalaBearTwoAdicity")
+	}
+	if CosetLDEExt(extBuf, KoalaBearCosetShift, math.MaxInt, make([]ExtElem, 4)) {
+		t.Fatal("expected CosetLDEExt to reject logBlowup == math.MaxInt without overflowing")
+	}
+	if CosetLDEExt(extBuf, KoalaBearCosetShift, 0, extBuf) {
+		t.Fatal("expected CosetLDEExt to reject aliasing out == coeffs")
+	}
+	extOverlap := make([]ExtElem, 12)
+	if CosetLDEExt(extOverlap[2:6], KoalaBearCosetShift, 1, extOverlap[0:8]) {
+		t.Fatal("expected CosetLDEExt to reject partial slice overlap")
+	}
+
+	// 3. NewDegreeShaver / ShaveColumn domain, negative-k, and partial overlap checks.
+	assertPanics(t, "NewDegreeShaver invalid logN with k=0", func() {
+		_ = NewDegreeShaver(KoalaBearTwoAdicity+1, 0)
+	})
+	assertPanics(t, "NewDegreeShaver negative k", func() {
+		_ = NewDegreeShaver(4, -1)
+	})
+	ds := NewDegreeShaver(4, 2)
+	shaveAlias := make([]Elem, 18)
+	assertPanics(t, "ShaveColumn exact aliasing", func() {
+		ds.ShaveColumn(shaveAlias[:16], shaveAlias[:16])
+	})
+	assertPanics(t, "ShaveColumn partial overlap", func() {
+		ds.ShaveColumn(shaveAlias[0:16], shaveAlias[1:17])
+	})
+
+	// 4. ArenaAlloc integer-overflow safety on huge element counts.
+	var smallBuf [64]byte
+	ar := NewArenaAlloc(smallBuf[:])
+	if _, ok := ar.AllocUint32(math.MaxInt); ok {
+		t.Fatal("expected AllocUint32(math.MaxInt) to fail closed")
+	}
+	if _, ok := ar.AllocElems(math.MaxInt); ok {
+		t.Fatal("expected AllocElems(math.MaxInt) to fail closed")
+	}
+	if _, ok := ar.AllocExtElems(math.MaxInt); ok {
+		t.Fatal("expected AllocExtElems(math.MaxInt) to fail closed")
+	}
+	if _, ok := ar.AllocHashes32(math.MaxInt); ok {
+		t.Fatal("expected AllocHashes32(math.MaxInt) to fail closed")
+	}
+
+	// 5. ValidatePoKoSPublicInputs exposed zero-PK rejection & unexposed constraint count parity.
+	badExposedPI := PoKoSPublicInputs{
+		ChainIdentifier: 1,
+		HasExposedPK:    0x01,
+		ExpectedPubKeyA: [32]byte{},
+	}
+	if ValidatePoKoSPublicInputs(badExposedPI) {
+		t.Fatal("expected ValidatePoKoSPublicInputs to reject HasExposedPK=1 with all-zero ExpectedPubKeyA")
+	}
+	prog := getPoKoSProgram()
+	currZero := make([]ExtElem, pokosNumCols)
+	nextZero := make([]ExtElem, pokosNumCols)
+	selsZero := make([]ExtElem, len(prog.Templates))
+	var preZero pokosEvalPrecomp
+	var piUnexp PoKoSPublicInputs
+	_, unexpVec := evalPoKoSConstraintsCore(
+		prog,
+		currZero,
+		nextZero,
+		selsZero,
+		&preZero,
+		ExtOne(),
+		piUnexp,
+		make([]Elem, 0, ExpectedPoKoSUnexposedConstraintCount),
+	)
+	if len(unexpVec) != ExpectedPoKoSUnexposedConstraintCount {
+		t.Fatalf("unexposed constraint count = %d, want %d", len(unexpVec), ExpectedPoKoSUnexposedConstraintCount)
+	}
+
+	// 6. validateVKDescriptor quotient-domain, multi-round query cap, and fixed-wire cap checks + PoW filter bound.
+	quotOverflowVK := newPoKoSVKDescriptor(8)
+	quotOverflowVK.LogTraceLen = 22
+	quotOverflowVK.LogBlowup = 2
+	quotOverflowVK.NumQuotientChunks = 8 // 22 + bits.Len(8) = 26 > 24
+	quotOverflowVK.FoldingFactors = []uint8{1}
+	if err := validateVKDescriptor(quotOverflowVK, false); !errors.Is(err, ErrInvalidVKDescriptor) {
+		t.Fatalf("expected ErrInvalidVKDescriptor on quotient domain > 2^24, got %v", err)
+	}
+
+	queryCapVK := newPoKoSVKDescriptor(8)
+	queryCapVK.NumQueries = 120
+	queryCapVK.FoldingFactors = []uint8{1, 1, 1} // 120*2 + 60 + 30 = 330 > MaxTotalMerkleQueries (256)
+	if err := validateVKDescriptor(queryCapVK, false); !errors.Is(err, ErrInvalidVKDescriptor) {
+		t.Fatalf("expected ErrInvalidVKDescriptor on cumulative queries > MaxTotalMerkleQueries, got %v", err)
+	}
+
+	wireCapVK := newPoKoSVKDescriptor(8)
+	wireCapVK.NumCols = 2048 // OOD alone > 131072 B
+	if err := validateVKDescriptor(wireCapVK, false); !errors.Is(err, ErrInvalidVKDescriptor) {
+		t.Fatalf("expected ErrInvalidVKDescriptor on fixed wire > MaxSingleProofWitnessBytes, got %v", err)
+	}
+
+	var powChal [32]byte
+	if _, ok := minePoWNonceParallel(powChal, 0, func([8]byte) bool { return false }); ok {
+		t.Fatal("expected minePoWNonceParallel(grindingBits=0) to fail when acceptNonce rejects")
+	}
+	var rejectCalls atomic.Uint32
+	if _, ok := minePoWNonceParallel(powChal, 1, func([8]byte) bool {
+		rejectCalls.Add(1)
+		return false
+	}); ok {
+		t.Fatal("expected minePoWNonceParallel(grindingBits=1) to terminate with ok=false when acceptNonce always rejects")
+	}
+	if got := rejectCalls.Load(); got != maxPoWFilterRejects {
+		t.Fatalf("minePoWNonceParallel acceptNonce call count = %d, want exact %d", got, maxPoWFilterRejects)
+	}
 }

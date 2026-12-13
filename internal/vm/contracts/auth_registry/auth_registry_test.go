@@ -6,6 +6,7 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -759,5 +760,276 @@ func TestAuthRegistry_AmortizedStep0SeedCursorAndFailClosedExposure(t *testing.T
 	// Now entries[500] resolves EXPOSED(1) with its exact 32-byte Ed25519 public key!
 	if hasExp, pk, err := auth_registry.ResolveLegacyEd25519Exposure(ctx.ms, ctx, entries[500].Address); err != nil || hasExp != 1 || pk != entries[500].PubKey {
 		t.Fatalf("post-amortization exposure(500) = (%d, %x, %v), want (1, %x, nil)", hasExp, pk, err, entries[500].PubKey)
+	}
+}
+
+type failingKVReader struct {
+	err error
+}
+
+func (f failingKVReader) Get([]byte) ([]byte, io.Closer, error) {
+	return nil, nil, f.err
+}
+
+func (f failingKVReader) NewIter(_, _ []byte) (storage.KVIterator, error) {
+	return nil, f.err
+}
+
+type failingWitnessReader struct {
+	err error
+}
+
+func (f failingWitnessReader) GetWitnessSidecar(_, _ types.Hash) (nom.DecodedWitnessSidecar, bool, error) {
+	return nom.DecodedWitnessSidecar{}, false, f.err
+}
+
+func TestAuditRegressions_WitnessSidecarSunsetAndWriteOnceReveals(t *testing.T) {
+	t.Parallel()
+
+	pqMask := uint64(pow.SporkBitStateRoot | pow.SporkBitPQAccounts | pow.SporkBitDynamicPlasma)
+	ctx, _ := newAuthTestCtx(50, pqMask)
+	contract := auth_registry.NewContract(ctx.params)
+	rescueM, _ := contract.GetMethod(auth_registry.SelectorRescueWithPoKoS)
+	recExpM, _ := contract.GetMethod(auth_registry.SelectorRecordExposedEd25519Key)
+
+	sponsorSeed := makeSeed(0x81)
+	sponsorKP, err := crypto.NewMLDSA44PQKeyPair(sponsorSeed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	sponsorAddr, err := types.DerivePQAddressFromWire(sponsorKP.PublicKeyWire())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	targetSeed := makeSeed(0x82)
+	targetEdPub := ed25519.NewKeyFromSeed(targetSeed[:]).Public().(ed25519.PublicKey)
+	targetAddr := types.PubKeyToAddress(targetEdPub)
+
+	// 1. F-01: Witness-stripped v2 sendBlock (HasStoredWitnessCommitment=true, ProofWitness=nil)
+	// MUST return vmerr.IsInternalError wrapping nom.ErrMissingWitnessSidecar in ReceiveBlock
+	// rather than falling through into validateSend and turning into a deterministic rollback.
+	dummySig := make([]byte, crypto.WireMLDSA44SigSize)
+	dummySig[0] = crypto.AlgMLDSA44
+	rescueData, err := auth_registry.ABI().PackMethod(
+		"RescueWithPoKoS",
+		targetAddr,
+		crypto.AlgMLDSA44,
+		sponsorKP.PublicKeyWire()[1:],
+		dummySig,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	strippedSend := &nom.AccountBlock{
+		Version:                    2,
+		ChainIdentifier:            1,
+		BlockType:                  nom.BlockTypeUserSend,
+		Address:                    sponsorAddr,
+		ToAddress:                  types.AuthRegistryContract,
+		Height:                     1,
+		Data:                       rescueData,
+		HasStoredWitnessCommitment: true,
+		StoredWitnessCommitment:    types.Hash{0xde, 0xad, 0xbe, 0xef},
+		ProofWitness:               nil,
+	}
+	_, recvErr := rescueM.ReceiveBlock(ctx, strippedSend)
+	if recvErr == nil || !vmerr.IsInternalError(recvErr) || !errors.Is(recvErr, nom.ErrMissingWitnessSidecar) {
+		t.Fatalf("stripped v2 sendBlock ReceiveBlock err = %v, want InternalError wrapping ErrMissingWitnessSidecar", recvErr)
+	}
+
+	// 2. F-01: Genuine underlying KVReader I/O errors in ResolveLegacyEd25519Exposure and
+	// ResolveGenesisHashChecked MUST propagate as vmerr.IsInternalError, whereas malformed stored
+	// bytes (ErrCorruptEncoding, ErrInvalidAuthRecord, ErrInvalidSporkRecord) remain deterministic.
+	diskErr := errors.New("injected pebble I/O read failure")
+	errOv := storage.NewFlatOverlay(failingKVReader{err: diskErr}, nil, nil)
+	errMS := chain.NewMomentumStoreOverlay(errOv, nil, nil)
+	_, _, expErr := auth_registry.ResolveLegacyEd25519Exposure(errMS, nil, targetAddr)
+	if expErr == nil || !vmerr.IsInternalError(expErr) || !errors.Is(expErr, diskErr) {
+		t.Fatalf("DB I/O error in ResolveLegacyEd25519Exposure = %v, want InternalError wrapping diskErr", expErr)
+	}
+	if _, gErr := auth_registry.ResolveGenesisHashChecked(errMS, ctx.params); gErr == nil || !vmerr.IsInternalError(gErr) || !errors.Is(gErr, diskErr) {
+		t.Fatalf("DB I/O error in ResolveGenesisHashChecked = %v, want InternalError wrapping diskErr", gErr)
+	}
+
+	ctxCorrupt, _ := newAuthTestCtx(50, pqMask)
+	revKey := chain.AuthExternalRevealStorageKey(targetAddr)
+	if err := ctxCorrupt.SetStorage(revKey[:], []byte{0x01, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, corruptErr := auth_registry.ResolveLegacyEd25519Exposure(ctxCorrupt.ms, ctxCorrupt, targetAddr)
+	if !errors.Is(corruptErr, vmerr.ErrAuthUnknownExposure) || vmerr.IsInternalError(corruptErr) {
+		t.Fatalf("corrupt [0x03] encoding err = %v, want deterministic ErrAuthUnknownExposure (non-internal)", corruptErr)
+	}
+
+	// Corrupt [0x00] account frontier identifier -> deterministic chain.ErrCorruptEncoding (not InternalError).
+	ctxBadFrontier, badFrontierOv := newAuthTestCtx(50, pqMask)
+	acctPrefix := chain.AccountStorePrefix(targetAddr)
+	badFrontierKey := append(acctPrefix[:], 0x00)
+	badFrontierOv.Put(badFrontierKey, []byte{0xff, 0xff})
+	if _, _, fErr := auth_registry.ResolveLegacyEd25519Exposure(ctxBadFrontier.ms, ctxBadFrontier, targetAddr); !errors.Is(fErr, chain.ErrCorruptEncoding) || vmerr.IsInternalError(fErr) {
+		t.Fatalf("corrupt [0x00] frontier err = %v, want deterministic ErrCorruptEncoding", fErr)
+	}
+
+	// A-01: Successful stripped v2 block read followed by a witness-sidecar storage I/O error
+	// MUST propagate as vmerr.IsInternalError (not ErrCorruptEncoding), whereas a genuinely
+	// corrupt sidecar (nom.ErrCorruptWitnessSidecar) remains deterministic ErrCorruptEncoding.
+	_, sidecarOv := newAuthTestCtx(50, pqMask)
+	stageMS := chain.NewMomentumStoreOverlay(sidecarOv, nil, nil)
+	v2SendH1 := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Address:         targetAddr,
+		ToAddress:       sponsorAddr,
+		Height:          1,
+		Hash:            types.Hash{0xaa, 0xbb, 0xcc, 0x01},
+		PublicKey:       append([]byte{crypto.AlgEd25519}, targetEdPub...),
+		Signature:       make([]byte, 1+crypto.Ed25519SigSize),
+	}
+	if err := stageMS.GetAccountStore(targetAddr).SetFrontier(v2SendH1); err != nil {
+		t.Fatal(err)
+	}
+	witnessIOErr := errors.New("injected witness sidecar pebble read failure")
+	msWitnessIO := chain.NewMomentumStoreOverlay(sidecarOv, nil, nil)
+	msWitnessIO.SetWitnessReader(failingWitnessReader{err: witnessIOErr})
+	if _, _, wIOErr := auth_registry.ResolveLegacyEd25519Exposure(msWitnessIO, nil, targetAddr); wIOErr == nil || !vmerr.IsInternalError(wIOErr) || !errors.Is(wIOErr, witnessIOErr) || errors.Is(wIOErr, chain.ErrCorruptEncoding) {
+		t.Fatalf("witness sidecar I/O err in ResolveLegacyEd25519Exposure = %v, want InternalError wrapping witnessIOErr without ErrCorruptEncoding", wIOErr)
+	}
+	if _, moreIOErr := msWitnessIO.GetAccountStore(targetAddr).MoreByHeight(1, 1); moreIOErr == nil || !errors.Is(moreIOErr, witnessIOErr) || errors.Is(moreIOErr, chain.ErrCorruptEncoding) {
+		t.Fatalf("MoreByHeight witness I/O err = %v, want witnessIOErr without ErrCorruptEncoding", moreIOErr)
+	}
+	msWitnessCorrupt := chain.NewMomentumStoreOverlay(sidecarOv, nil, nil)
+	msWitnessCorrupt.SetWitnessReader(failingWitnessReader{err: nom.ErrCorruptWitnessSidecar})
+	if _, _, wCorruptErr := auth_registry.ResolveLegacyEd25519Exposure(msWitnessCorrupt, nil, targetAddr); !errors.Is(wCorruptErr, chain.ErrCorruptEncoding) || !errors.Is(wCorruptErr, nom.ErrCorruptWitnessSidecar) || vmerr.IsInternalError(wCorruptErr) {
+		t.Fatalf("corrupt witness sidecar err = %v, want deterministic ErrCorruptEncoding wrapping ErrCorruptWitnessSidecar", wCorruptErr)
+	}
+
+	// Corrupt [0x01] AuthRecord -> deterministic chain.ErrInvalidAuthRecord (not InternalError).
+	ctxBadRec, _ := newAuthTestCtx(50, pqMask)
+	badRecKey := chain.AuthRecordStorageKey(targetAddr)
+	if err := ctxBadRec.SetStorage(badRecKey[:], []byte{0xde, 0xad}); err != nil {
+		t.Fatal(err)
+	}
+	validRescueSend := strippedSend.Copy()
+	validRescueSend.HasStoredWitnessCommitment = false
+	validRescueSend.StoredWitnessCommitment = types.ZeroHash
+	validRescueSend.ProofWitness = []byte{crypto.AlgProofWHIRSha3V1, 0x00}
+	if _, rErr := rescueM.ReceiveBlock(ctxBadRec, validRescueSend); !errors.Is(rErr, chain.ErrInvalidAuthRecord) || vmerr.IsInternalError(rErr) {
+		t.Fatalf("corrupt [0x01] AuthRecord err = %v, want deterministic ErrInvalidAuthRecord", rErr)
+	}
+
+	// 3. F-02: VerifyRescueSendProof MUST reject AlgHybridEdMLDSA44 (0x81) with ErrABLegacyCryptoDisabled
+	// once LegacyCryptoSunsetSpork is active at incHeight, before running PoP / STARK verification.
+	sunsetID := types.Hash(ctx.params.Config().LegacyCryptoSunsetSporkID)
+	rawSunset, err := (chain.SporkRecord{
+		ID:                sunsetID,
+		Name:              "pq-sunset",
+		Activated:         true,
+		EnforcementHeight: 10,
+	}).EncodeABI()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sporkKey [1 + types.HashSize]byte
+	sporkKey[0] = 0x01
+	copy(sporkKey[1:], sunsetID[:])
+	if err := ctx.ms.GetAccountStore(types.SporkContract).SetStorage(sporkKey[:], rawSunset); err != nil {
+		t.Fatal(err)
+	}
+
+	hybS1 := makeSeed(0x83)
+	hybS2 := makeSeed(0x84)
+	hybKP, err := crypto.NewHybridEdMLDSA44KeyPair(hybS1[:], hybS2[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	dummyHybSig := make([]byte, crypto.WireHybridSigSize)
+	dummyHybSig[0] = crypto.AlgHybridEdMLDSA44
+	hybRescueData, err := auth_registry.ABI().PackMethod(
+		"RescueWithPoKoS",
+		targetAddr,
+		crypto.AlgHybridEdMLDSA44,
+		hybKP.PublicKeyWire()[1:],
+		dummyHybSig,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybRescueSend := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Address:         sponsorAddr,
+		ToAddress:       types.AuthRegistryContract,
+		Height:          1,
+		Data:            hybRescueData,
+		ProofWitness:    []byte{crypto.AlgProofWHIRSha3V1, 0x00},
+	}
+	if err := auth_registry.VerifyRescueSendProof(ctx.ms, ctx.params, 50, hybRescueSend); !errors.Is(err, vmerr.ErrABLegacyCryptoDisabled) {
+		t.Fatalf("post-sunset VerifyRescueSendProof(0x81) err = %v, want ErrABLegacyCryptoDisabled", err)
+	}
+
+	// Corrupt [0x01] SporkRecord -> deterministic chain.ErrInvalidSporkRecord (not InternalError).
+	ctxBadSpork, _ := newAuthTestCtx(50, pqMask)
+	if err := ctxBadSpork.ms.GetAccountStore(types.SporkContract).SetStorage(sporkKey[:], []byte{0xba, 0xad}); err != nil {
+		t.Fatal(err)
+	}
+	if sErr := auth_registry.VerifyRescueSendProof(ctxBadSpork.ms, ctxBadSpork.params, 50, hybRescueSend); !errors.Is(sErr, chain.ErrInvalidSporkRecord) || vmerr.IsInternalError(sErr) {
+		t.Fatalf("corrupt SporkRecord err = %v, want deterministic ErrInvalidSporkRecord", sErr)
+	}
+
+	// 4. F-03: Write-once external Ed25519 reveal semantics across RecordExposedEd25519Key and RecordExternalEd25519Reveal,
+	// preserving exact 1-write FlatOverlay.Changes() patch hashes on identical re-submission.
+	recData, err := auth_registry.ABI().PackMethod("RecordExposedEd25519Key", []byte(targetEdPub))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recSend := &nom.AccountBlock{
+		Version: 2, ChainIdentifier: 1, BlockType: nom.BlockTypeUserSend,
+		Address: sponsorAddr, ToAddress: types.AuthRegistryContract, Height: 2, Data: recData,
+	}
+	if _, err := recExpM.ReceiveBlock(ctx, recSend); err != nil {
+		t.Fatalf("first RecordExposedEd25519Key: %v", err)
+	}
+	// Layer a fresh transaction FlatOverlay over committed state and verify duplicate submission still stages 1 write.
+	baseMem := storage.NewMemEngine()
+	authPrefix := chain.AccountStorePrefix(types.AuthRegistryContract)
+	rawRevKey := make([]byte, 0, len(authPrefix)+1+len(revKey))
+	rawRevKey = append(rawRevKey, authPrefix[:]...)
+	rawRevKey = append(rawRevKey, 0x04) // PrefixAccountContractStorage
+	rawRevKey = append(rawRevKey, revKey[:]...)
+	batch := baseMem.NewBatch()
+	if err := batch.Set(rawRevKey, []byte(targetEdPub)); err != nil {
+		t.Fatal(err)
+	}
+	if err := batch.Commit(false); err != nil {
+		t.Fatal(err)
+	}
+	_ = batch.Close()
+	txOv := storage.NewFlatOverlay(baseMem, nil, nil)
+	txMS := chain.NewMomentumStoreOverlay(txOv, nil, nil)
+	txCtx := &authTestCtx{
+		authAS:   txMS.GetAccountStore(types.AuthRegistryContract),
+		ms:       txMS,
+		frontier: ctx.frontier,
+		incH:     50,
+		mask:     pqMask,
+		params:   ctx.params,
+	}
+	if _, err := recExpM.ReceiveBlock(txCtx, recSend); err != nil {
+		t.Fatalf("idempotent RecordExposedEd25519Key on txOverlay: %v", err)
+	}
+	if gotWrites := txOv.Changes().Len(); gotWrites != 1 {
+		t.Fatalf("duplicate RecordExposedEd25519Key staged %d writes, want 1 (preserve ChangesHash)", gotWrites)
+	}
+	if err := auth_registry.RecordExternalEd25519Reveal(ctx.authAS, targetEdPub); err != nil {
+		t.Fatalf("idempotent RecordExternalEd25519Reveal: %v", err)
+	}
+	var wantPK32 [32]byte
+	copy(wantPK32[:], targetEdPub)
+	gotPK, found, err := ctx.ms.GetExternalEd25519Reveal(targetAddr)
+	if err != nil || !found || gotPK != wantPK32 {
+		t.Fatalf("stored external reveal = (%x, %v, %v), want (%x, true, nil)", gotPK, found, err, wantPK32)
 	}
 }

@@ -1,6 +1,7 @@
 package pokos_test
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/zenon-network/go-zenon/internal/crypto"
@@ -106,5 +107,62 @@ func TestBuildPoKoSRescueUnexposedAndExposedAndHybridUpgradePop(t *testing.T) {
 	}
 	if !crypto.VerifyPQBound(crypto.DomainAuthPopV3, pureKey.PublicKeyWire(), upDigest[:], upSig) {
 		t.Fatalf("SignUpgradeHybridPop failed pure ML-DSA-44 verification")
+	}
+}
+
+func TestBuildPoKoSRescuePreflightValidation(t *testing.T) {
+	legacyKS, err := wallet.NewRandomKeyStore()
+	if err != nil {
+		t.Fatalf("NewRandomKeyStore: %v", err)
+	}
+	defer legacyKS.Zeroize()
+
+	legacyKP, err := legacyKS.DeriveForIndexPath(0)
+	if err != nil {
+		t.Fatalf("DeriveForIndexPath: %v", err)
+	}
+	defer legacyKP.Zeroize()
+
+	edSeed, err := pokos.ExtractEd25519Seed(legacyKP)
+	if err != nil {
+		t.Fatalf("ExtractEd25519Seed: %v", err)
+	}
+	defer clear(edSeed[:])
+
+	pqKS, err := wallet.NewRandomPQSeedKeyStore(crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("NewRandomPQSeedKeyStore: %v", err)
+	}
+	defer pqKS.Zeroize()
+
+	destKey, err := pqKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+	if err != nil {
+		t.Fatalf("DerivePQForIndex: %v", err)
+	}
+	defer destKey.Zeroize()
+
+	validReq := pokos.RescueRequest{
+		ChainIdentifier:     1,
+		GenesisMomentumHash: types.Hash{0x01},
+		SenderAddress:       destKey.Address,
+		SenderHeight:        1,
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*pokos.RescueRequest)
+	}{
+		{"zero ChainIdentifier", func(r *pokos.RescueRequest) { r.ChainIdentifier = 0 }},
+		{"zero GenesisMomentumHash", func(r *pokos.RescueRequest) { r.GenesisMomentumHash = types.ZeroHash }},
+		{"zero SenderAddress", func(r *pokos.RescueRequest) { r.SenderAddress = types.ZeroAddress }},
+		{"zero SenderHeight", func(r *pokos.RescueRequest) { r.SenderHeight = 0 }},
+	}
+
+	for _, tc := range cases {
+		req := validReq
+		tc.mutate(&req)
+		if _, err := pokos.BuildPoKoSRescue(edSeed, destKey, req); !errors.Is(err, pokos.ErrInvalidRescueRequest) {
+			t.Fatalf("%s: got err=%v, want ErrInvalidRescueRequest", tc.name, err)
+		}
 	}
 }

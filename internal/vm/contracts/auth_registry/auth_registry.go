@@ -321,7 +321,7 @@ func ResolveLegacyEd25519Exposure(
 		revKey := chain.AuthExternalRevealStorageKey(targetAddress)
 		raw, sErr := authCtx.GetStorage(revKey[:])
 		if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
-			return 0, [32]byte{}, sErr
+			return 0, [32]byte{}, vmerr.InternalError(sErr)
 		}
 		if len(raw) > 0 {
 			if len(raw) != crypto.Ed25519PubKeySize ||
@@ -336,7 +336,10 @@ func ResolveLegacyEd25519Exposure(
 	if !foundExt {
 		pk, ok, gErr := ms.GetExternalEd25519Reveal(targetAddress)
 		if gErr != nil {
-			return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+			if errors.Is(gErr, chain.ErrCorruptEncoding) {
+				return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+			}
+			return 0, [32]byte{}, vmerr.InternalError(gErr)
 		}
 		if ok {
 			extPK = pk
@@ -347,7 +350,10 @@ func ResolveLegacyEd25519Exposure(
 	acct := ms.GetAccountStore(targetAddress)
 	acctPK, foundAcct, aErr := acct.GetLegacyEd25519PK()
 	if aErr != nil {
-		return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+		if errors.Is(aErr, chain.ErrCorruptEncoding) {
+			return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+		}
+		return 0, [32]byte{}, vmerr.InternalError(aErr)
 	}
 	if foundAcct {
 		if crypto.ValidateEd25519PublicKey(acctPK[:]) != nil || types.PubKeyToAddress(acctPK[:]) != targetAddress {
@@ -364,20 +370,20 @@ func ResolveLegacyEd25519Exposure(
 
 	hh, err := acct.Identifier()
 	if err != nil {
-		return 0, [32]byte{}, err
+		return 0, [32]byte{}, wrapAuthStorageErr(err)
 	}
 	checkSeedCursorPassedTarget := func() error {
 		var rawCursor []byte
 		if authCtx != nil {
 			raw, sErr := authCtx.GetStorage([]byte{chain.AuthRegistryPrefixSeedCursor})
 			if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
-				return sErr
+				return vmerr.InternalError(sErr)
 			}
 			rawCursor = raw
 		} else {
 			raw, ok, gErr := ms.GetAccountStore(types.AuthRegistryContract).GetStorage([]byte{chain.AuthRegistryPrefixSeedCursor})
 			if gErr != nil {
-				return vmerr.ErrAuthUnknownExposure
+				return vmerr.InternalError(gErr)
 			}
 			if ok {
 				rawCursor = raw
@@ -404,6 +410,11 @@ func ResolveLegacyEd25519Exposure(
 		if blk == nil {
 			return out, vmerr.ErrAuthUnknownExposure
 		}
+		if blk.Version >= 2 && blk.HasStoredWitnessCommitment {
+			if wErr := nom.EnsureBlockWitnessRehydrated(blk); wErr != nil {
+				return out, vmerr.InternalError(wErr)
+			}
+		}
 		rawPK, ok := chain.ExtractMomentumProducerEd25519PK(blk.PublicKey)
 		if !ok || len(rawPK) != crypto.Ed25519PubKeySize || types.PubKeyToAddress(rawPK) != targetAddress {
 			return out, vmerr.ErrAuthUnknownExposure
@@ -414,7 +425,7 @@ func ResolveLegacyEd25519Exposure(
 
 	blk1, err := acct.ByHeight(1)
 	if err != nil {
-		return 0, [32]byte{}, err
+		return 0, [32]byte{}, wrapAuthStorageErr(err)
 	}
 	if blk1 == nil {
 		return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
@@ -443,7 +454,7 @@ func ResolveLegacyEd25519Exposure(
 	}
 	blk2, err := acct.ByHeight(2)
 	if err != nil {
-		return 0, [32]byte{}, err
+		return 0, [32]byte{}, wrapAuthStorageErr(err)
 	}
 	pk, exErr := extractBlockEdPK(blk2)
 	if exErr != nil {
@@ -520,7 +531,7 @@ func PromoteDuePendingRotations(authAS *chain.AccountStore, inclusionHeight uint
 }
 
 // RecordExternalEd25519Reveal records [0x03] || PubKeyToAddress(rawPK32) -> rawPK32
-// on authAS if rawPK32 is a valid 32-byte Ed25519 public key and not yet recorded.
+// on authAS if rawPK32 is a valid 32-byte Ed25519 public key and no valid entry is recorded yet.
 func RecordExternalEd25519Reveal(authAS *chain.AccountStore, rawPK32 []byte) error {
 	if authAS == nil || len(rawPK32) != crypto.Ed25519PubKeySize {
 		return nil
@@ -534,7 +545,9 @@ func RecordExternalEd25519Reveal(authAS *chain.AccountStore, rawPK32 []byte) err
 	if err != nil {
 		return err
 	}
-	if ok && bytes.Equal(existing, rawPK32) {
+	if ok && len(existing) == crypto.Ed25519PubKeySize &&
+		crypto.ValidateEd25519PublicKey(existing) == nil &&
+		types.PubKeyToAddress(existing) == addr {
 		return nil
 	}
 	val := make([]byte, crypto.Ed25519PubKeySize)
@@ -554,7 +567,9 @@ func writePrevalidatedExternalReveal(authAS *chain.AccountStore, entry chain.Ext
 	if err != nil {
 		return err
 	}
-	if ok && bytes.Equal(existing, entry.PubKey[:]) {
+	if ok && len(existing) == crypto.Ed25519PubKeySize &&
+		crypto.ValidateEd25519PublicKey(existing) == nil &&
+		types.PubKeyToAddress(existing) == entry.Address {
 		return nil
 	}
 	val := make([]byte, crypto.Ed25519PubKeySize)
@@ -646,15 +661,40 @@ func SeedExternalEd25519RevealsWindow(
 	return nil
 }
 
+func wrapAuthStorageErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if vmerr.IsInternalError(err) ||
+		errors.Is(err, chain.ErrCorruptEncoding) ||
+		errors.Is(err, chain.ErrInvalidAuthRecord) ||
+		errors.Is(err, chain.ErrInvalidSporkRecord) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 // ResolveGenesisHash returns the canonical GenesisMomentumHash (height 1) from ms,
 // falling back to params.Config().AlphanetGenesisHash when ms has no height-1 header.
 func ResolveGenesisHash(ms *chain.MomentumStore, params *common.ProtocolParams) types.Hash {
+	h, _ := ResolveGenesisHashChecked(ms, params)
+	return h
+}
+
+// ResolveGenesisHashChecked resolves the canonical height-1 GenesisMomentumHash from ms,
+// falling back to params.Config().AlphanetGenesisHash only when ms is nil or has no height-1
+// header yet, and propagating any underlying storage or decode error.
+func ResolveGenesisHashChecked(ms *chain.MomentumStore, params *common.ProtocolParams) (types.Hash, error) {
 	if ms != nil {
-		if gen, err := ms.HeaderByHeight(1); err == nil && gen != nil && gen.Hash != types.ZeroHash {
-			return gen.Hash
+		gen, err := ms.HeaderByHeight(1)
+		if err != nil {
+			return types.ZeroHash, wrapAuthStorageErr(err)
+		}
+		if gen != nil && gen.Hash != types.ZeroHash {
+			return gen.Hash, nil
 		}
 	}
-	return types.Hash(abi_common.ResolveParams(params).Config().AlphanetGenesisHash)
+	return types.Hash(abi_common.ResolveParams(params).Config().AlphanetGenesisHash), nil
 }
 
 func resolveAuthChainID(ctx abi_common.VmContext, fallbackParams *common.ProtocolParams, sendBlock *nom.AccountBlock) uint64 {
@@ -717,13 +757,16 @@ func savePendingRotationToCtx(
 	}
 	recKey := chain.AuthRecordStorageKey(targetAddr)
 	if err := ctx.SetStorage(recKey[:], packed); err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 
 	idxKey := chain.AuthPendingIndexStorageKey(effHeight, targetAddr)
 	var one [8]byte
 	binary.BigEndian.PutUint64(one[:], 1)
-	return ctx.SetStorage(idxKey[:], one[:])
+	if err := ctx.SetStorage(idxKey[:], one[:]); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 func isSunsetActiveAtInclusion(ctx abi_common.VmContext, fallbackParams *common.ProtocolParams, incMS *chain.MomentumStore, incHeight uint64) (bool, error) {
@@ -870,7 +913,7 @@ func (m *RotateKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.
 	if param.AlgId == crypto.AlgHybridEdMLDSA44 {
 		sunset, sErr := isSunsetActiveAtInclusion(ctx, m.params, incMS, incH)
 		if sErr != nil {
-			return nil, sErr
+			return nil, wrapAuthStorageErr(sErr)
 		}
 		if sunset {
 			return nil, vmerr.ErrABLegacyCryptoDisabled
@@ -880,7 +923,7 @@ func (m *RotateKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.
 	targetAddr := sendBlock.Address
 	rec, err := loadAuthRecordFromCtx(ctx, targetAddr, incH)
 	if err != nil {
-		return nil, err
+		return nil, wrapAuthStorageErr(err)
 	}
 	if param.ExpectedRotationNonce != rec.RotationNonce {
 		return nil, vmerr.ErrAuthStaleGeneration
@@ -892,9 +935,13 @@ func (m *RotateKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.
 		return nil, vmerr.ErrAuthNonceOverflow
 	}
 
+	genesisHash, err := ResolveGenesisHashChecked(incMS, ctx.Params())
+	if err != nil {
+		return nil, err
+	}
 	popIn := AuthPopInput{
 		ChainIdentifier:       resolveAuthChainID(ctx, m.params, sendBlock),
-		GenesisMomentumHash:   ResolveGenesisHash(incMS, ctx.Params()),
+		GenesisMomentumHash:   genesisHash,
 		OpByte:                AuthPopOpRotateKey,
 		TargetAddress:         targetAddr,
 		SenderAddress:         sendBlock.Address,
@@ -983,9 +1030,18 @@ func VerifyRescueSendProof(
 	if ms == nil {
 		return vmerr.ErrAuthUnknownExposure
 	}
+	if param.AlgId == crypto.AlgHybridEdMLDSA44 {
+		sunset, sErr := isSunsetActiveAtInclusion(nil, params, ms, incHeight)
+		if sErr != nil {
+			return wrapAuthStorageErr(sErr)
+		}
+		if sunset {
+			return vmerr.ErrABLegacyCryptoDisabled
+		}
+	}
 	var expectedNonce uint64
 	if rec, hasRec, rErr := ms.EffectiveAuthRecordAt(param.TargetAddress, incHeight); rErr != nil {
-		return rErr
+		return wrapAuthStorageErr(rErr)
 	} else if hasRec {
 		if rec.HasActiveKey() {
 			return vmerr.ErrAuthTargetAlreadyPQ
@@ -1002,7 +1058,10 @@ func VerifyRescueSendProof(
 	if chainID == 0 {
 		chainID = abi_common.ResolveParams(params).ChainIdentifier()
 	}
-	genesisHash := ResolveGenesisHash(ms, params)
+	genesisHash, err := ResolveGenesisHashChecked(ms, params)
+	if err != nil {
+		return err
+	}
 	popIn := AuthPopInput{
 		ChainIdentifier:       chainID,
 		GenesisMomentumHash:   genesisHash,
@@ -1042,6 +1101,11 @@ func (m *RescueWithPoKoSMethod) ValidateSendBlock(block *nom.AccountBlock) error
 }
 
 func (m *RescueWithPoKoSMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.AccountBlock) ([]*nom.AccountBlock, error) {
+	if sendBlock != nil && sendBlock.Version >= 2 && sendBlock.HasStoredWitnessCommitment {
+		if err := nom.EnsureBlockWitnessRehydrated(sendBlock); err != nil {
+			return nil, vmerr.InternalError(err)
+		}
+	}
 	param, err := m.validateSend(sendBlock, false)
 	if err != nil {
 		return nil, err
@@ -1057,7 +1121,7 @@ func (m *RescueWithPoKoSMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock
 	if param.AlgId == crypto.AlgHybridEdMLDSA44 {
 		sunset, sErr := isSunsetActiveAtInclusion(ctx, m.params, incMS, incH)
 		if sErr != nil {
-			return nil, sErr
+			return nil, wrapAuthStorageErr(sErr)
 		}
 		if sunset {
 			return nil, vmerr.ErrABLegacyCryptoDisabled
@@ -1066,7 +1130,7 @@ func (m *RescueWithPoKoSMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock
 
 	rec, err := loadAuthRecordFromCtx(ctx, param.TargetAddress, incH)
 	if err != nil {
-		return nil, err
+		return nil, wrapAuthStorageErr(err)
 	}
 	if rec.HasActiveKey() {
 		return nil, vmerr.ErrAuthTargetAlreadyPQ
@@ -1079,7 +1143,10 @@ func (m *RescueWithPoKoSMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock
 	}
 
 	chainID := resolveAuthChainID(ctx, m.params, sendBlock)
-	genesisHash := ResolveGenesisHash(incMS, ctx.Params())
+	genesisHash, err := ResolveGenesisHashChecked(incMS, ctx.Params())
+	if err != nil {
+		return nil, err
+	}
 	popIn := AuthPopInput{
 		ChainIdentifier:       chainID,
 		GenesisMomentumHash:   genesisHash,
@@ -1189,7 +1256,7 @@ func (m *PrecommitKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 	if param.AlgId == crypto.AlgHybridEdMLDSA44 {
 		sunset, sErr := isSunsetActiveAtInclusion(ctx, m.params, incMS, incH)
 		if sErr != nil {
-			return nil, sErr
+			return nil, wrapAuthStorageErr(sErr)
 		}
 		if sunset {
 			return nil, vmerr.ErrABLegacyCryptoDisabled
@@ -1199,20 +1266,20 @@ func (m *PrecommitKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 	targetAS := incMS.GetAccountStore(param.TargetAddress)
 	hh, err := targetAS.Identifier()
 	if err != nil {
-		return nil, err
+		return nil, wrapAuthStorageErr(err)
 	}
 	if hh.Height != 0 {
 		return nil, vmerr.ErrAuthTargetAlreadyPQ
 	}
 	if _, hasCached, cErr := targetAS.GetCachedPublicKey(); cErr != nil {
-		return nil, cErr
+		return nil, wrapAuthStorageErr(cErr)
 	} else if hasCached {
 		return nil, vmerr.ErrAuthTargetAlreadyPQ
 	}
 
 	rec, err := loadAuthRecordFromCtx(ctx, param.TargetAddress, incH)
 	if err != nil {
-		return nil, err
+		return nil, wrapAuthStorageErr(err)
 	}
 	if rec.HasActiveKey() {
 		return nil, vmerr.ErrAuthTargetAlreadyPQ
@@ -1224,9 +1291,13 @@ func (m *PrecommitKeyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *n
 		return nil, vmerr.ErrAuthNonceOverflow
 	}
 
+	genesisHash, err := ResolveGenesisHashChecked(incMS, ctx.Params())
+	if err != nil {
+		return nil, err
+	}
 	popIn := AuthPopInput{
 		ChainIdentifier:       resolveAuthChainID(ctx, m.params, sendBlock),
-		GenesisMomentumHash:   ResolveGenesisHash(incMS, ctx.Params()),
+		GenesisMomentumHash:   genesisHash,
 		OpByte:                AuthPopOpPrecommitKey,
 		TargetAddress:         param.TargetAddress,
 		SenderAddress:         sendBlock.Address,
@@ -1310,7 +1381,7 @@ func (m *UpgradeHybridToPureMLDSA44Method) ReceiveBlock(ctx abi_common.VmContext
 	targetAddr := sendBlock.Address
 	rec, err := loadAuthRecordFromCtx(ctx, targetAddr, incH)
 	if err != nil {
-		return nil, err
+		return nil, wrapAuthStorageErr(err)
 	}
 	if param.ExpectedRotationNonce != rec.RotationNonce {
 		return nil, vmerr.ErrAuthStaleGeneration
@@ -1334,7 +1405,7 @@ func (m *UpgradeHybridToPureMLDSA44Method) ReceiveBlock(ctx abi_common.VmContext
 		}
 		cachedWire, ok, cErr := incMS.GetAccountStore(targetAddr).GetCachedPublicKey()
 		if cErr != nil {
-			return nil, cErr
+			return nil, wrapAuthStorageErr(cErr)
 		}
 		if !ok || len(cachedWire) != crypto.WireHybridPubSize || cachedWire[0] != crypto.AlgHybridEdMLDSA44 {
 			return nil, vmerr.ErrInvalidArguments
@@ -1342,10 +1413,14 @@ func (m *UpgradeHybridToPureMLDSA44Method) ReceiveBlock(ctx abi_common.VmContext
 		hybridRaw = cachedWire[1:]
 	}
 
+	genesisHash, err := ResolveGenesisHashChecked(incMS, ctx.Params())
+	if err != nil {
+		return nil, err
+	}
 	mldsaRaw := hybridRaw[crypto.Ed25519PubKeySize:]
 	popIn := AuthPopInput{
 		ChainIdentifier:       resolveAuthChainID(ctx, m.params, sendBlock),
-		GenesisMomentumHash:   ResolveGenesisHash(incMS, ctx.Params()),
+		GenesisMomentumHash:   genesisHash,
 		OpByte:                AuthPopOpUpgradeHybrid,
 		TargetAddress:         targetAddr,
 		SenderAddress:         sendBlock.Address,
@@ -1410,10 +1485,32 @@ func (m *RecordExposedEd25519KeyMethod) ReceiveBlock(ctx abi_common.VmContext, s
 	}
 	addr := types.PubKeyToAddress(param.EdPub32)
 	k := chain.AuthExternalRevealStorageKey(addr)
+	existing, sErr := ctx.GetStorage(k[:])
+	if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
+		return nil, vmerr.InternalError(sErr)
+	}
+	if len(existing) == crypto.Ed25519PubKeySize &&
+		crypto.ValidateEd25519PublicKey(existing) == nil &&
+		types.PubKeyToAddress(existing) == addr &&
+		!bytes.Equal(existing, param.EdPub32) {
+		return nil, vmerr.ErrInvalidEDDSAPubKey
+	}
+	if incMS := abi_common.EffectiveInclusionMomentumStore(ctx); incMS != nil {
+		acctPK, foundAcct, aErr := incMS.GetAccountStore(addr).GetLegacyEd25519PK()
+		if aErr != nil && !errors.Is(aErr, chain.ErrCorruptEncoding) {
+			return nil, vmerr.InternalError(aErr)
+		}
+		if foundAcct &&
+			crypto.ValidateEd25519PublicKey(acctPK[:]) == nil &&
+			types.PubKeyToAddress(acctPK[:]) == addr &&
+			!bytes.Equal(acctPK[:], param.EdPub32) {
+			return nil, vmerr.ErrInvalidEDDSAPubKey
+		}
+	}
 	val := make([]byte, crypto.Ed25519PubKeySize)
 	copy(val, param.EdPub32)
 	if err := ctx.SetStorage(k[:], val); err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	return nil, nil
 }
