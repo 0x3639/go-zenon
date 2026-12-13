@@ -1380,3 +1380,43 @@ func TestAccountPoolSupersededAuthEvictionSameHashWitnessRejectAndWitnessCaps(t 
 		t.Fatalf("ForceAdd Case-2 verifiedAtHeight = %d, want 2", gotForceVerified)
 	}
 }
+
+func TestReadEffectiveAuthRecordFromReaderEmptyValueParity(t *testing.T) {
+	t.Parallel()
+
+	addr := types.Address{0: types.UserAddrByte, 19: 0x77}
+	key := NomAuthRecordLogicalKey(addr)
+
+	mem := storage.NewMemEngine()
+	defer func() { _ = mem.Close() }()
+	b := mem.NewBatch()
+	if err := b.Set(key[:], []byte{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.Commit(false); err != nil {
+		t.Fatal(err)
+	}
+	_ = b.Close()
+
+	if _, found, err := ReadEffectiveAuthRecordFromReader(mem, addr, 10); err != nil || found {
+		t.Fatalf("KVReader empty AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	vsEng := storage.NewMemEngine()
+	defer func() { _ = vsEng.Close() }()
+	vs, err := storage.NewVersionedStore(vsEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = vs.Close() }()
+	p := storage.NewPatch()
+	p.Put(key[:], []byte{})
+	if err := vs.Add(1, types.Hash{0x01}, p); err != nil {
+		t.Fatal(err)
+	}
+	view := vs.AcquireView()
+	defer view.Release()
+	if _, found, err := ReadEffectiveAuthRecordFromReader(view, addr, 10); err != nil || found {
+		t.Fatalf("FrontierView empty AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+}

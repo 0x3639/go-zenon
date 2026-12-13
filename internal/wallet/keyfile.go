@@ -329,6 +329,14 @@ func (kf *KeyFile) ValidateHeader() error {
 	if len(kf.Crypto.CipherData) < GCMTagLen {
 		return ErrInvalidCipherData
 	}
+	plainLen := len(kf.Crypto.CipherData) - GCMTagLen
+	if kf.Version == KeyFileVersionV2 && kf.SeedMode == SeedModePQ256 {
+		if plainLen != PQSeedBytes {
+			return ErrInvalidCipherData
+		}
+	} else if !isValidEntropyLength(plainLen) {
+		return ErrInvalidCipherData
+	}
 	return nil
 }
 
@@ -481,6 +489,9 @@ func (kf *KeyFile) Write(path string) error {
 	}
 	cleanup = false
 
+	// Best-effort parent directory fsync after atomic rename: Windows and some
+	// virtual/network filesystems reject fsync on directory descriptors even
+	// after the rename has committed cleanPath.
 	dirFile, err := os.Open(dir)
 	if err == nil {
 		_ = dirFile.Sync()

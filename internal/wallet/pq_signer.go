@@ -130,7 +130,7 @@ type PQKeyPair struct {
 // NewPQKeyPair constructs a PQKeyPair bound to key's natively derived Zenon address
 // (0x02 z1q{2,f,g,t}... for PQ/hybrid suites, or 0x00 for AlgEd25519).
 func NewPQKeyPair(key *crypto.PQKeyPair) (*PQKeyPair, error) {
-	if key == nil {
+	if key == nil || !key.HasPrivateKey() {
 		return nil, ErrInvalidPQSigner
 	}
 	pubWire := key.PublicKeyWire()
@@ -156,7 +156,7 @@ func NewPQKeyPair(key *crypto.PQKeyPair) (*PQKeyPair, error) {
 // NewPQKeyPairForAddress constructs a PQKeyPair signing on behalf of an explicit
 // user/validator address (such as an AuthRegistry-rotated 0x00 Pillar or cold vault).
 func NewPQKeyPairForAddress(addr types.Address, key *crypto.PQKeyPair) (*PQKeyPair, error) {
-	if key == nil || addr == types.ZeroAddress || !types.IsAllowedUserSenderClass(addr) {
+	if key == nil || !key.HasPrivateKey() || addr == types.ZeroAddress || !types.IsAllowedUserSenderClass(addr) {
 		return nil, ErrInvalidPQSigner
 	}
 	if _, err := crypto.ValidatePublicKeyWire(key.PublicKeyWire()); err != nil {
@@ -373,8 +373,7 @@ func (p *PQKeyPair) AlgID() uint8 {
 	return p.Key.AlgID()
 }
 
-// Valid implements BlockSigner for *PQKeyPair.
-func (p *PQKeyPair) Valid() bool {
+func (p *PQKeyPair) hasValidPublicKey() bool {
 	if p == nil || p.Key == nil || p.Address == types.ZeroAddress {
 		return false
 	}
@@ -382,9 +381,15 @@ func (p *PQKeyPair) Valid() bool {
 	return err == nil
 }
 
+// Valid implements BlockSigner for *PQKeyPair (reporting whether p has both a
+// valid public key/address and usable non-zeroized private-key material).
+func (p *PQKeyPair) Valid() bool {
+	return p.hasValidPublicKey() && p.Key.HasPrivateKey()
+}
+
 // PublicKeyV1 returns the 32-byte raw Ed25519 key iff AlgID() == AlgEd25519, else nil.
 func (p *PQKeyPair) PublicKeyV1() []byte {
-	if !p.Valid() || p.Key.AlgID() != crypto.AlgEd25519 {
+	if !p.hasValidPublicKey() || p.Key.AlgID() != crypto.AlgEd25519 {
 		return nil
 	}
 	wire := p.Key.PublicKeyWire()
@@ -415,7 +420,7 @@ func (p *PQKeyPair) SignV1(hash32 []byte) ([]byte, error) {
 
 // PublicKeyWire implements BlockSigner for *PQKeyPair.
 func (p *PQKeyPair) PublicKeyWire() []byte {
-	if !p.Valid() {
+	if !p.hasValidPublicKey() {
 		return nil
 	}
 	return p.Key.PublicKeyWire()

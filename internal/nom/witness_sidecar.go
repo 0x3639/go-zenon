@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"math"
+	"slices"
 	"sync"
 
 	"github.com/zenon-network/go-zenon/internal/crypto"
@@ -651,6 +652,9 @@ func collectWitnessSidecarWritesFiltered(
 			Value:  v,
 		})
 	}
+	slices.SortFunc(out, func(a, b storage.SidecarEntry) int {
+		return bytes.Compare(a.RelKey, b.RelKey)
+	})
 	return out, nil
 }
 

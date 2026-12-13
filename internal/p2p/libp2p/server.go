@@ -1193,6 +1193,47 @@ func (s *Libp2pServer) isNodeOrPQConnectedLocked(id p2p.NodeID) bool {
 	return false
 }
 
+// isPeerConnectedLocked reports whether pid, whose NodeID is id, is connected
+// under that identity or under the ML-DSA-44 identity it last authenticated.
+func (s *Libp2pServer) isPeerConnectedLocked(pid peer.ID, id p2p.NodeID) bool {
+	pqID := s.knownPQNodeIDForPeerLocked(pid)
+	return s.isNodeOrPQConnectedLocked(id) || (!pqID.IsZero() && s.isNodeOrPQConnectedLocked(pqID))
+}
+
+// connectedUnderAliasLocked reports whether the node with identities id and pqID
+// (zero when unknown) is already connected under a NodeID other than id. Two
+// streams of the same NodeID are left to the simultaneous-dial tie-breaker,
+// which cannot order streams of different ones.
+func (s *Libp2pServer) connectedUnderAliasLocked(id, pqID p2p.NodeID) bool {
+	for _, p := range s.peers {
+		if p.id == id {
+			continue
+		}
+		if !p.pqID.IsZero() && (p.pqID == id || p.pqID == pqID) {
+			return true
+		}
+		if !pqID.IsZero() && p.id == pqID {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Libp2pServer) knownPQNodeIDForPeerLocked(pid peer.ID) p2p.NodeID {
+	if s.pqTransport == nil || pid == "" {
+		return p2p.NodeID{}
+	}
+	pqPID, ok := s.pqTransport.PQPeerIDFor(pid)
+	if !ok {
+		return p2p.NodeID{}
+	}
+	nid, err := tlspq.PQNodeIDFromPeerID(pqPID)
+	if err != nil {
+		return p2p.NodeID{}
+	}
+	return nid
+}
+
 func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 	if ai.ID == "" || len(ai.Addrs) == 0 {
 		return false
@@ -1208,7 +1249,11 @@ func (s *Libp2pServer) dialAddrInfoAuto(ai peer.AddrInfo) bool {
 		s.mu.Unlock()
 		return false
 	}
-	if s.isNodeOrPQConnectedLocked(nodeID) {
+	if pqNodeID := s.knownPQNodeIDForPeerLocked(ai.ID); !pqNodeID.IsZero() && s.isSelfNodeID(pqNodeID) {
+		s.mu.Unlock()
+		return false
+	}
+	if s.isPeerConnectedLocked(ai.ID, nodeID) {
 		s.mu.Unlock()
 		return false
 	}
@@ -1676,7 +1721,7 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 		return err
 	}
 	s.mu.RLock()
-	alreadyConnected := s.isNodeOrPQConnectedLocked(expectedNodeID)
+	alreadyConnected := s.isPeerConnectedLocked(ai.ID, expectedNodeID)
 	s.mu.RUnlock()
 	if alreadyConnected {
 		return nil
@@ -1705,7 +1750,7 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 			return dialCtx.Err()
 		}
 		s.mu.RLock()
-		alreadyConnected = s.isNodeOrPQConnectedLocked(expectedNodeID)
+		alreadyConnected = s.isPeerConnectedLocked(ai.ID, expectedNodeID)
 		_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
 		s.mu.RUnlock()
 		if alreadyConnected || (!s.outboundWinsSimultaneousDial(expectedNodeID) && inboundHandshaking) {
@@ -1729,7 +1774,7 @@ func (s *Libp2pServer) dialAddrInfoClaimed(ctx context.Context, ai peer.AddrInfo
 	// inbound handshake is already in flight, yield unless both sides support
 	// the tie-breaker and our outbound stream is the tie-breaker winner.
 	s.mu.RLock()
-	alreadyConnected = s.isNodeOrPQConnectedLocked(expectedNodeID)
+	alreadyConnected = s.isPeerConnectedLocked(ai.ID, expectedNodeID)
 	_, inboundHandshaking := s.inFlightHandshakes[ai.ID]
 	s.mu.RUnlock()
 	if alreadyConnected ||
@@ -1775,8 +1820,13 @@ func writeStreamDisc(stream network.Stream, reason p2p.DiscReason, timeout time.
 	}, HandshakePayloadCap)
 }
 
+const discDrainTimeout = 50 * time.Millisecond
+
 func rejectStreamWithReason(stream network.Stream, reason p2p.DiscReason) {
 	writeStreamDisc(stream, reason, discWriteTimeout)
+	_ = stream.CloseWrite()
+	_ = stream.SetReadDeadline(time.Now().Add(discDrainTimeout))
+	_, _ = io.CopyN(io.Discard, stream, int64(HandshakePayloadCap)+16)
 	_ = stream.Close()
 }
 
@@ -1847,6 +1897,7 @@ const (
 	setupFailed setupOutcome = iota
 	setupAdmitted
 	setupAlreadyConnected
+	setupBenignReject // we refused the stream ourselves (self or shutting down); no dial penalty
 )
 
 // isSimultaneousOpenDialErr reports whether a Host.Connect error matches an
@@ -2029,14 +2080,36 @@ func (s *Libp2pServer) waitIdentifyConns(ctx context.Context, pid peer.ID, conns
 	}
 }
 
+func (s *Libp2pServer) resolveStreamPQIdentity(remotePeerID peer.ID, remoteNodeID p2p.NodeID, secProto lp2pproto.ID) (peer.ID, p2p.NodeID) {
+	if secProto != tlspq.ProtocolID {
+		return "", p2p.NodeID{}
+	}
+	if remoteNodeID.IsPQNodeID() {
+		return remotePeerID, remoteNodeID
+	}
+	s.mu.RLock()
+	pqTr := s.pqTransport
+	s.mu.RUnlock()
+	if pqTr != nil {
+		if pid, ok := pqTr.PQPeerIDFor(remotePeerID); ok {
+			if nid, err := tlspq.PQNodeIDFromPeerID(pid); err == nil {
+				return pid, nid
+			}
+		}
+	}
+	return "", p2p.NodeID{}
+}
+
 func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 	remotePeerID := stream.Conn().RemotePeer()
-	expectedNodeID, err := s.resolveStreamNodeID(remotePeerID, stream.Conn().ConnState().Security)
+	secProto := stream.Conn().ConnState().Security
+	expectedNodeID, err := s.resolveStreamNodeID(remotePeerID, secProto)
 	if err != nil {
 		rejectStreamWithReason(stream, p2p.DiscInvalidIdentity)
 		return
 	}
-	if s.isSelfNodeID(expectedNodeID) {
+	_, expectedPQNodeID := s.resolveStreamPQIdentity(remotePeerID, expectedNodeID, secProto)
+	if s.isSelfNodeID(expectedNodeID) || (!expectedPQNodeID.IsZero() && s.isSelfNodeID(expectedPQNodeID)) {
 		rejectStreamWithReason(stream, p2p.DiscSelf)
 		return
 	}
@@ -2058,6 +2131,11 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 		if s.stopped {
 			s.mu.Unlock()
 			rejectStreamWithReason(stream, p2p.DiscQuitting)
+			return
+		}
+		if s.connectedUnderAliasLocked(expectedNodeID, expectedPQNodeID) {
+			s.mu.Unlock()
+			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 			return
 		}
 		// Only wait for Identify when a simultaneous-dial collision is active and
@@ -2085,12 +2163,6 @@ func (s *Libp2pServer) handleInboundStream(stream network.Stream) {
 				return
 			}
 			replacingOutbound = true
-		} else if s.isNodeOrPQConnectedLocked(expectedNodeID) {
-			// Connected under its other (classical or PQ) identity: the
-			// simultaneous-dial tie-breaker only orders streams of one NodeID.
-			s.mu.Unlock()
-			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
-			return
 		}
 		if _, inflight := s.inFlightHandshakes[remotePeerID]; inflight {
 			s.mu.Unlock()
@@ -2226,20 +2298,19 @@ func (s *Libp2pServer) setupStream(
 		}
 	}()
 
-	if s.isSelfNodeID(expectedNodeID) {
-		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
-		_ = stream.Reset()
-		return setupFailed
+	secProto := stream.Conn().ConnState().Security
+	_, expectedPQNodeID := s.resolveStreamPQIdentity(remotePeerID, expectedNodeID, secProto)
+	if s.isSelfNodeID(expectedNodeID) || (!expectedPQNodeID.IsZero() && s.isSelfNodeID(expectedPQNodeID)) {
+		rejectStreamWithReason(stream, p2p.DiscSelf)
+		return setupBenignReject
 	}
 
 	// Simultaneous base P2P handshake (0x00) under pre-handshake cap (2,057B).
-	_ = stream.SetDeadline(time.Now().Add(StreamWriteTimeout))
-	ourHS := s.localProtoHandshake()
-	writeErrCh := make(chan error, 1)
 	var tg *common.TaskGroup
 	var h host.Host
 	var stopped bool
 	yield := false
+	alias := false
 	identified := false
 	for {
 		outTieBreak := !inbound && s.peerHasTieBreaker(remotePeerID)
@@ -2247,7 +2318,8 @@ func (s *Libp2pServer) setupStream(
 		tg = s.tg
 		h = s.host
 		stopped = s.stopped
-		if !inbound && !stopped && tg != nil && h != nil {
+		alias = s.connectedUnderAliasLocked(expectedNodeID, expectedPQNodeID)
+		if !inbound && !stopped && !alias && tg != nil && h != nil {
 			_, inboundHandshaking := s.inFlightHandshakes[remotePeerID]
 			connected := s.isNodeOrPQConnectedLocked(expectedNodeID)
 			if (inboundHandshaking || connected) && !outTieBreak && !identified {
@@ -2271,39 +2343,41 @@ func (s *Libp2pServer) setupStream(
 		return setupAlreadyConnected
 	}
 	if stopped || tg == nil || h == nil {
-		_ = stream.Reset()
-		return setupFailed
+		if stopped {
+			rejectStreamWithReason(stream, p2p.DiscQuitting)
+		} else {
+			_ = stream.Reset()
+		}
+		return setupBenignReject
 	}
+	if alias {
+		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+		return setupAlreadyConnected
+	}
+	_ = stream.SetDeadline(time.Now().Add(StreamWriteTimeout))
+	ourHS := s.localProtoHandshake()
+	writeErrCh := make(chan error, 1)
 	if !tg.Go(func(context.Context) {
 		writeErrCh <- WriteStreamFrame(stream, p2p.Msg{
 			Code:    p2p.HandshakeMsgCode,
 			Payload: p2p.EncodeProtoHandshake(ourHS),
 		}, HandshakePayloadCap)
 	}) {
-		_ = stream.Reset()
-		return setupFailed
+		rejectStreamWithReason(stream, p2p.DiscQuitting)
+		return setupBenignReject
 	}
 	firstMsg, readErr := ReadStreamFrame(stream, HandshakePayloadCap)
 	writeErr := <-writeErrCh
 	_ = stream.SetDeadline(time.Time{})
-	if readErr != nil || writeErr != nil {
+	if readErr != nil || writeErr != nil || firstMsg.Code == p2p.DiscMsgCode {
+		// A disconnect reason is only the remote's claim, so it never exempts the
+		// dial from backoff by itself: a hostile listener could answer
+		// DiscAlreadyConnected or DiscQuitting forever and be redialed every tick.
+		// Only a connection we can see locally, under either identity, does.
 		_ = stream.Reset()
 		if !inbound {
 			s.mu.RLock()
-			connected := s.isNodeOrPQConnectedLocked(expectedNodeID)
-			_, inFlight := s.inFlightHandshakes[remotePeerID]
-			s.mu.RUnlock()
-			if connected || inFlight {
-				return setupAlreadyConnected
-			}
-		}
-		return setupFailed
-	}
-	if firstMsg.Code == p2p.DiscMsgCode {
-		_ = stream.Reset()
-		if !inbound {
-			s.mu.RLock()
-			connected := s.isNodeOrPQConnectedLocked(expectedNodeID)
+			connected := s.isPeerConnectedLocked(remotePeerID, expectedNodeID)
 			_, inFlight := s.inFlightHandshakes[remotePeerID]
 			s.mu.RUnlock()
 			if connected || inFlight {
@@ -2322,7 +2396,7 @@ func (s *Libp2pServer) setupStream(
 		remoteHS p2p.ProtoHandshake
 		err      error
 	)
-	if stream.Conn().ConnState().Security == tlspq.ProtocolID {
+	if secProto == tlspq.ProtocolID {
 		remoteHS, err = p2p.DecodeProtoHandshakeAllowPQ(firstMsg.Payload)
 		if err == nil && s.cfg.RequirePQSecurity && !remoteHS.ID.IsPQNodeID() {
 			err = tlspq.ErrClassicalIdentityForbidden
@@ -2350,10 +2424,10 @@ func (s *Libp2pServer) setupStream(
 		s.closeConnIfDisconnected(stream, expectedNodeID)
 		return setupFailed
 	}
-	if s.isSelfNodeID(remoteHS.ID) {
-		writeStreamDisc(stream, p2p.DiscSelf, discWriteTimeout)
-		_ = stream.Reset()
-		return setupFailed
+	pqPeerID, pqNodeID := s.resolveStreamPQIdentity(remotePeerID, remoteHS.ID, secProto)
+	if s.isSelfNodeID(remoteHS.ID) || (!pqNodeID.IsZero() && s.isSelfNodeID(pqNodeID)) {
+		rejectStreamWithReason(stream, p2p.DiscSelf)
+		return setupBenignReject
 	}
 
 	matched := s.matchProtocols(remoteHS.Caps)
@@ -2369,51 +2443,7 @@ func (s *Libp2pServer) setupStream(
 		remoteAddrStr = remoteMA.String()
 	}
 
-	var (
-		pqPeerID peer.ID
-		pqNodeID p2p.NodeID
-	)
-	if stream.Conn().ConnState().Security == tlspq.ProtocolID {
-		if remoteHS.ID.IsPQNodeID() {
-			pqPeerID = remotePeerID
-			pqNodeID = remoteHS.ID
-		} else {
-			s.mu.RLock()
-			pqTr := s.pqTransport
-			s.mu.RUnlock()
-			if pqTr != nil {
-				if pid, ok := pqTr.PQPeerIDFor(remotePeerID); ok {
-					if nid, nErr := tlspq.PQNodeIDFromPeerID(pid); nErr == nil {
-						pqPeerID = pid
-						pqNodeID = nid
-					}
-				}
-			}
-		}
-	}
-
 	countedOrigin := inbound && !exempt
-	lp := newLibp2pPeerWithBudget(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched, s.readQueueByteCap)
-	lp.pqID = pqNodeID
-	lp.countedOrigin = countedOrigin
-	lp.clock = s.clock
-	lp.canCloseConn = func() bool {
-		s.mu.RLock()
-		defer s.mu.RUnlock()
-		if lp.superseded.Load() {
-			return false
-		}
-		if cur, ok := s.peers[remoteHS.ID]; ok && cur != lp {
-			return false
-		}
-		if _, inFlight := s.inFlightHandshakes[remotePeerID]; inFlight {
-			return false
-		}
-		if s.outboundHandshaking[remoteHS.ID] > 0 {
-			return false
-		}
-		return true
-	}
 
 	if !s.peerHasTieBreaker(remotePeerID) {
 		nowCheck := s.clock.Now()
@@ -2438,15 +2468,22 @@ func (s *Libp2pServer) setupStream(
 
 	// Admission under mu (L3): atomically transition from inFlightHandshakes /
 	// outboundHandshaking -> peers, resolving simultaneous-dial races via
-	// deterministic NodeID tie-breaking when the remote advertises support.
+	// deterministic NodeID tie-breaking when the remote advertises support. The
+	// libp2pPeer (which allocates a child TaskGroup) is constructed only after all
+	// admission checks pass, so rejected streams never retain a child context on
+	// tg.Context().
 	s.mu.Lock()
 	clearInFlightLocked()
 	clearOutHSLocked()
 	if s.stopped {
 		s.mu.Unlock()
-		writeStreamDisc(stream, p2p.DiscQuitting, discWriteTimeout)
-		_ = stream.Reset()
-		return setupFailed
+		rejectStreamWithReason(stream, p2p.DiscQuitting)
+		return setupBenignReject
+	}
+	if s.connectedUnderAliasLocked(remoteHS.ID, pqNodeID) {
+		s.mu.Unlock()
+		rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
+		return setupAlreadyConnected
 	}
 	if existing, exists := s.peers[remoteHS.ID]; exists {
 		canReplace := false
@@ -2459,8 +2496,7 @@ func (s *Libp2pServer) setupStream(
 		}
 		if !canReplace {
 			s.mu.Unlock()
-			writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
-			_ = stream.Reset()
+			rejectStreamWithReason(stream, p2p.DiscAlreadyConnected)
 			return setupAlreadyConnected
 		}
 		if countedOrigin && s.originCounts[origin]+s.inFlightOriginCounts[origin] >= s.maxInboundPerOrigin {
@@ -2477,12 +2513,6 @@ func (s *Libp2pServer) setupStream(
 		}
 		existing.superseded.Store(true)
 		supersededPeer = existing
-	} else if s.isNodeOrPQConnectedLocked(remoteHS.ID) {
-		// Connected under its other (classical or PQ) identity.
-		s.mu.Unlock()
-		writeStreamDisc(stream, p2p.DiscAlreadyConnected, discWriteTimeout)
-		_ = stream.Reset()
-		return setupAlreadyConnected
 	} else {
 		if len(s.peers) >= s.cfg.MaxPeers {
 			s.mu.Unlock()
@@ -2496,6 +2526,27 @@ func (s *Libp2pServer) setupStream(
 			_ = stream.Reset()
 			return setupFailed
 		}
+	}
+	lp := newLibp2pPeerWithBudget(tg.Context(), stream, remotePeerID, remoteHS, remoteAddrStr, inbound, origin, matched, s.readQueueByteCap)
+	lp.pqID = pqNodeID
+	lp.countedOrigin = countedOrigin
+	lp.clock = s.clock
+	lp.canCloseConn = func() bool {
+		s.mu.RLock()
+		defer s.mu.RUnlock()
+		if lp.superseded.Load() {
+			return false
+		}
+		if cur, ok := s.peers[remoteHS.ID]; ok && cur != lp {
+			return false
+		}
+		if _, inFlight := s.inFlightHandshakes[remotePeerID]; inFlight {
+			return false
+		}
+		if s.outboundHandshaking[remoteHS.ID] > 0 {
+			return false
+		}
+		return true
 	}
 	if countedOrigin {
 		s.originCounts[origin]++

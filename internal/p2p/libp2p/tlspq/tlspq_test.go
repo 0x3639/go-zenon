@@ -3,6 +3,7 @@ package tlspq_test
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"errors"
 	"io"
 	"net"
@@ -383,5 +384,59 @@ func TestTLSPQExporterRoleAndSignatureTamperRejection(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("HandshakeTimeout failed to bound stalled peer: took %v", elapsed)
+	}
+
+	// 7. S3-05: Peers omitting or mismatching ALPN "znn-tls-pq-1" MUST be rejected.
+	// 7a. Omitted ALPN: Go TLS 1.3 completes with NegotiatedProtocol == "", so the
+	// client TLS handshake succeeds and SecureInbound MUST fail with ErrInvalidALPN
+	// before reading any exporter auth frame (preventing false-pass on EOF).
+	{
+		cConn, sConn := net.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			_, sErr := trResp.SecureInbound(context.Background(), sConn, "")
+			_ = sConn.Close()
+			errCh <- sErr
+		}()
+		rawClient := tls.Client(cConn, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+			NextProtos:         nil,
+		})
+		if cErr := rawClient.Handshake(); cErr != nil {
+			_ = cConn.Close()
+			t.Fatalf("expected omitted-ALPN TLS 1.3 client handshake to complete before server ALPN guard: %v", cErr)
+		}
+		sErr := <-errCh
+		_ = rawClient.Close()
+		_ = cConn.Close()
+		if !errors.Is(sErr, tlspq.ErrInvalidALPN) {
+			t.Fatalf("omitted-ALPN SecureInbound err = %v, want ErrInvalidALPN", sErr)
+		}
+	}
+	// 7b. Mismatched ALPN: TLS 1.3 handshake itself rejects with no_application_protocol.
+	{
+		cConn, sConn := net.Pipe()
+		errCh := make(chan error, 1)
+		go func() {
+			_, sErr := trResp.SecureInbound(context.Background(), sConn, "")
+			_ = sConn.Close()
+			errCh <- sErr
+		}()
+		rawClient := tls.Client(cConn, &tls.Config{
+			InsecureSkipVerify: true,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			CurvePreferences:   []tls.CurveID{tls.X25519MLKEM768},
+			NextProtos:         []string{"wrong-alpn"},
+		})
+		cErr := rawClient.Handshake()
+		_ = cConn.Close()
+		sErr := <-errCh
+		if cErr == nil || sErr == nil {
+			t.Fatalf("mismatched-ALPN handshake unexpectedly succeeded: clientErr=%v serverErr=%v", cErr, sErr)
+		}
 	}
 }

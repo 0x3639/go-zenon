@@ -571,6 +571,38 @@ func TestMomentumV3HashAndCodecs(t *testing.T) {
 	}
 }
 
+func TestCollectBlocksWitnessSidecarWritesDeterministicSortOrder(t *testing.T) {
+	t.Parallel()
+
+	blocks := make([]*nom.AccountBlock, 8)
+	for i := range blocks {
+		blk := sampleV2UserBlock()
+		blk.Height = uint64(100 - i)
+		blk.Hash = types.Hash{byte(0xf0 - i*0x13), byte(i)}
+		blocks[i] = blk
+	}
+	first, err := nom.CollectBlocksWitnessSidecarWrites(blocks, nil)
+	if err != nil || len(first) != len(blocks) {
+		t.Fatalf("CollectBlocksWitnessSidecarWrites = (%d, %v), want %d entries", len(first), err, len(blocks))
+	}
+	for i := 1; i < len(first); i++ {
+		if bytes.Compare(first[i-1].RelKey, first[i].RelKey) >= 0 {
+			t.Fatalf("SidecarEntry[%d].RelKey (%x) not strictly sorted after [%d] (%x)", i, first[i].RelKey, i-1, first[i-1].RelKey)
+		}
+	}
+	for run := 0; run < 16; run++ {
+		again, err := nom.CollectBlocksWitnessSidecarWrites(blocks, nil)
+		if err != nil || len(again) != len(first) {
+			t.Fatalf("run %d failed: len=%d err=%v", run, len(again), err)
+		}
+		for i := range first {
+			if !bytes.Equal(first[i].RelKey, again[i].RelKey) || !bytes.Equal(first[i].Value, again[i].Value) {
+				t.Fatalf("run %d entry %d order diverged", run, i)
+			}
+		}
+	}
+}
+
 func FuzzAccountBlockV2RLPAndProto(f *testing.F) {
 	v2 := sampleV2UserBlock()
 	if raw, err := v2.EncodeRLP(); err == nil {

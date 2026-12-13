@@ -809,6 +809,269 @@ func TestPQCutoverIsolatedPathsPQSeedersLaggingSyncAndWildcardHost(t *testing.T)
 	}
 }
 
+func TestDuplicatePQIdentityAcrossPurePQAndHybridRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	idleProto := p2p.Protocol{
+		Name:    "eth",
+		Version: 61,
+		Length:  16,
+		Run: func(_ p2p.Peer, rw p2p.MsgReadWriter) error {
+			for {
+				if _, err := rw.ReadMsg(); err != nil {
+					return err
+				}
+			}
+		},
+	}
+
+	hostDB := storage.NewMemEngine()
+	defer func() { _ = hostDB.Close() }()
+	hostSecp, _ := p2p.GeneratePrivateKey()
+	hostPQ, _ := p2p.GeneratePQPrivateKey()
+	srvHost, err := libp2p.NewServer(libp2p.ServerConfig{
+		Key:          hostSecp,
+		PQKey:        hostPQ,
+		ListenAddr:   "127.0.0.1:0",
+		Protocols:    []p2p.Protocol{idleProto},
+		PeerDBEngine: hostDB,
+		DisableDHT:   true,
+	})
+	if err != nil {
+		t.Fatalf("srvHost NewServer: %v", err)
+	}
+	if err := srvHost.Start(ctx); err != nil {
+		t.Fatalf("srvHost.Start: %v", err)
+	}
+	defer func() { _ = srvHost.Stop() }()
+
+	// Connect Peer A in PurePQ mode using sharedPQ.
+	sharedPQ, _ := p2p.GeneratePQPrivateKey()
+	srvPure, err := libp2p.NewServer(libp2p.ServerConfig{
+		PQKey:         sharedPQ,
+		UsePQIdentity: true,
+		ListenAddr:    "127.0.0.1:0",
+		Protocols:     []p2p.Protocol{idleProto},
+		DisableDHT:    true,
+	})
+	if err != nil {
+		t.Fatalf("srvPure NewServer: %v", err)
+	}
+	if err := srvPure.Start(ctx); err != nil {
+		t.Fatalf("srvPure.Start: %v", err)
+	}
+	defer func() { _ = srvPure.Stop() }()
+
+	if err := srvHost.AddPeer(srvPure.ListenAddr()); err != nil {
+		t.Fatalf("srvHost.AddPeer(srvPure): %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && srvHost.PeerCount() == 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if srvHost.PeerCount() != 1 {
+		t.Fatalf("srvHost.PeerCount() = %d, want 1", srvHost.PeerCount())
+	}
+
+	// Isolate outbound duplicate admission (srvHost -> srvHybridOut) and inbound
+	// duplicate admission (srvHybridIn -> srvHost) as well as back-to-back reverse
+	// dial, verifying zero duplicate admissions on every side. A dialer that sees the
+	// duplicate itself records no dial failure. One that only has the remote's
+	// DiscAlreadyConnected backs off, like any unverifiable disconnect reason
+	// (TestSimultaneousDialHostileDiscAlreadyConnectedTriggersBackoff).
+	newHybridAlias := func(label string) (*libp2p.Libp2pServer, *storage.MemEngine) {
+		db := storage.NewMemEngine()
+		secpK, _ := p2p.GeneratePrivateKey()
+		srv, sErr := libp2p.NewServer(libp2p.ServerConfig{
+			Key:          secpK,
+			PQKey:        sharedPQ,
+			ListenAddr:   "127.0.0.1:0",
+			Protocols:    []p2p.Protocol{idleProto},
+			PeerDBEngine: db,
+			DisableDHT:   true,
+		})
+		if sErr != nil {
+			t.Fatalf("%s NewServer: %v", label, sErr)
+		}
+		if sErr := srv.Start(ctx); sErr != nil {
+			_ = db.Close()
+			t.Fatalf("%s Start: %v", label, sErr)
+		}
+		return srv, db
+	}
+
+	hostPID := srvHost.PeerID()
+
+	// 1. Outbound duplicate dial (srvHost -> srvHybridOut sharing sharedPQ).
+	srvHybridOut, outDB := newHybridAlias("srvHybridOut")
+	defer func() {
+		_ = srvHybridOut.Stop()
+		_ = outDB.Close()
+	}()
+	outPID := srvHybridOut.PeerID()
+	_, _, _ = srvHost.PeerDB().Upsert(outPID, []string{srvHybridOut.ListenAddr()}, "127.0.0.1")
+	_, _, _ = srvHybridOut.PeerDB().Upsert(hostPID, []string{srvHost.ListenAddr()}, "127.0.0.1")
+	if err := libp2p.DialAddrInfoForTest(ctx, srvHost, srvHybridOut.ListenAddr()); err != nil {
+		t.Fatalf("DialAddrInfoForTest(srvHost -> srvHybridOut): %v", err)
+	}
+	if srvHost.PeerCount() != 1 || srvHybridOut.PeerCount() != 0 {
+		t.Fatalf("after outbound dup dial: hostPeers=%d outAliasPeers=%d, want 1 and 0", srvHost.PeerCount(), srvHybridOut.PeerCount())
+	}
+	if rec, ok := srvHost.PeerDB().Get(outPID); !ok || rec.FailCount != 0 {
+		t.Fatalf("srvHost outbound benign duplicate recorded dial failure: ok=%v failCount=%d", ok, rec.FailCount)
+	}
+
+	// 2. Inbound duplicate dial on an isolated alias (srvHybridIn -> srvHost sharing sharedPQ).
+	srvHybridIn, inDB := newHybridAlias("srvHybridIn")
+	defer func() {
+		_ = srvHybridIn.Stop()
+		_ = inDB.Close()
+	}()
+	inPID := srvHybridIn.PeerID()
+	_, _, _ = srvHybridIn.PeerDB().Upsert(hostPID, []string{srvHost.ListenAddr()}, "127.0.0.1")
+	if err := libp2p.DialAddrInfoForTest(ctx, srvHybridIn, srvHost.ListenAddr()); err != nil {
+		t.Fatalf("DialAddrInfoForTest(srvHybridIn -> srvHost): %v", err)
+	}
+	if srvHost.PeerCount() != 1 || srvHybridIn.PeerCount() != 0 {
+		t.Fatalf("after inbound dup dial: hostPeers=%d inAliasPeers=%d, want 1 and 0", srvHost.PeerCount(), srvHybridIn.PeerCount())
+	}
+	if rec, ok := srvHybridIn.PeerDB().Get(hostPID); !ok || rec.FailCount != 1 {
+		t.Fatalf("srvHybridIn unverifiable DiscAlreadyConnected = (ok=%v failCount=%d), want ok=true failCount=1", ok, rec.FailCount)
+	}
+	if _, ok := srvHost.PeerDB().Get(inPID); ok {
+		t.Fatalf("rejected inbound duplicate alias %s polluted srvHost PeerDB", inPID)
+	}
+
+	// 3. Back-to-back reverse dial over an already-established TLS-PQ connection (srvHybridOut -> srvHost).
+	if err := libp2p.DialAddrInfoForTest(ctx, srvHybridOut, srvHost.ListenAddr()); err != nil {
+		t.Fatalf("DialAddrInfoForTest(srvHybridOut -> srvHost): %v", err)
+	}
+	if srvHost.PeerCount() != 1 || srvHybridOut.PeerCount() != 0 {
+		t.Fatalf("after reverse dup dial: hostPeers=%d outAliasPeers=%d, want 1 and 0", srvHost.PeerCount(), srvHybridOut.PeerCount())
+	}
+	if rec, ok := srvHybridOut.PeerDB().Get(hostPID); !ok || rec.FailCount != 1 {
+		t.Fatalf("srvHybridOut unverifiable DiscAlreadyConnected = (ok=%v failCount=%d), want ok=true failCount=1", ok, rec.FailCount)
+	}
+
+	// Contrast: a genuine protocol-mismatch dial failure (DiscUselessPeer) MUST still increment FailCount.
+	uselessSecp, _ := p2p.GeneratePrivateKey()
+	uselessPQ, _ := p2p.GeneratePQPrivateKey()
+	srvUseless, err := libp2p.NewServer(libp2p.ServerConfig{
+		Key:        uselessSecp,
+		PQKey:      uselessPQ,
+		ListenAddr: "127.0.0.1:0",
+		Protocols: []p2p.Protocol{{
+			Name:    "incompatible",
+			Version: 1,
+			Length:  1,
+			Run: func(_ p2p.Peer, _ p2p.MsgReadWriter) error {
+				return nil
+			},
+		}},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatalf("srvUseless NewServer: %v", err)
+	}
+	if err := srvUseless.Start(ctx); err != nil {
+		t.Fatalf("srvUseless.Start: %v", err)
+	}
+	defer func() { _ = srvUseless.Stop() }()
+
+	uselessPID := srvUseless.PeerID()
+	_, _, _ = srvHost.PeerDB().Upsert(uselessPID, []string{srvUseless.ListenAddr()}, "127.0.0.1")
+	if err := libp2p.DialAddrInfoForTest(ctx, srvHost, srvUseless.ListenAddr()); err != nil {
+		t.Fatalf("DialAddrInfoForTest(srvHost -> srvUseless): %v", err)
+	}
+	if rec, ok := srvHost.PeerDB().Get(uselessPID); !ok || rec.FailCount != 1 {
+		t.Fatalf("genuine DiscUselessPeer dial failure failCount = (ok=%v failCount=%d), want ok=true failCount=1", ok, rec.FailCount)
+	}
+
+	// 5. P2: A configured hybrid bootstrap alias sharing an already-connected pure-PQ
+	// identity MUST NOT starve automatic outbound maintenance from dialing a reachable
+	// alternative PeerDB seed when only 1 outbound deficit slot remains.
+	altSecp, _ := p2p.GeneratePrivateKey()
+	altPQ, _ := p2p.GeneratePQPrivateKey()
+	srvAltSeed, err := libp2p.NewServer(libp2p.ServerConfig{
+		Key:        altSecp,
+		PQKey:      altPQ,
+		ListenAddr: "127.0.0.1:0",
+		Protocols:  []p2p.Protocol{idleProto},
+		DisableDHT: true,
+	})
+	if err != nil {
+		t.Fatalf("srvAltSeed NewServer: %v", err)
+	}
+	if err := srvAltSeed.Start(ctx); err != nil {
+		t.Fatalf("srvAltSeed.Start: %v", err)
+	}
+	defer func() { _ = srvAltSeed.Stop() }()
+
+	maintDB := storage.NewMemEngine()
+	defer func() { _ = maintDB.Close() }()
+	maintSecp, _ := p2p.GeneratePrivateKey()
+	maintPQ, _ := p2p.GeneratePQPrivateKey()
+	srvMaint, err := libp2p.NewServer(libp2p.ServerConfig{
+		Key:               maintSecp,
+		PQKey:             maintPQ,
+		ListenAddr:        "127.0.0.1:0",
+		Protocols:         []p2p.Protocol{idleProto},
+		MinConnectedPeers: 2, // 1 outbound deficit slot left once srvPure is connected!
+		MaxPeers:          4,
+		DialLoopInterval:  time.Hour, // driven deterministically via MaintainPeersOnceForTest
+		PeerDBEngine:      maintDB,
+		DisableDHT:        true,
+	})
+	if err != nil {
+		t.Fatalf("srvMaint NewServer: %v", err)
+	}
+	if err := srvMaint.Start(ctx); err != nil {
+		t.Fatalf("srvMaint.Start: %v", err)
+	}
+	defer func() { _ = srvMaint.Stop() }()
+
+	if err := srvMaint.AddPeer(srvPure.ListenAddr()); err != nil {
+		t.Fatalf("srvMaint.AddPeer(srvPure): %v", err)
+	}
+	deadline = time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) && srvMaint.PeerCount() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if srvMaint.PeerCount() != 1 {
+		t.Fatalf("srvMaint initial PeerCount() = %d, want 1 (srvPure)", srvMaint.PeerCount())
+	}
+	_, altPort, ok := libp2p.ExtractRemoteIPPort(srvAltSeed.ListenAddr())
+	if !ok {
+		t.Fatalf("ExtractRemoteIPPort(srvAltSeed) failed for %q", srvAltSeed.ListenAddr())
+	}
+	altRawMA := "/ip4/127.0.0.1/tcp/" + itoaPort(altPort)
+	libp2p.SetBootstrapForTest(srvMaint, srvHybridOut.ListenAddr())
+	_, _, _ = srvMaint.PeerDB().Upsert(srvAltSeed.PeerID(), []string{altRawMA}, "127.0.0.1")
+
+	waitDialsIdle := func() {
+		d := time.Now().Add(3 * time.Second)
+		for time.Now().Before(d) && libp2p.DialingPeerCountForTest(srvMaint) > 0 {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	// Tick 1 probes srvHybridOut once, populates pqTransport[outPID] -> sharedPQ, and rejects cleanly.
+	libp2p.MaintainPeersOnceForTest(ctx, srvMaint)
+	waitDialsIdle()
+	// Tick 2 MUST skip srvHybridOut (known connected PQ alias) and connect srvAltSeed!
+	libp2p.MaintainPeersOnceForTest(ctx, srvMaint)
+
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (srvMaint.PeerCount() < 2 || srvAltSeed.PeerCount() < 1) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	waitDialsIdle()
+	if srvMaint.PeerCount() != 2 || srvAltSeed.PeerCount() != 1 || srvHybridOut.PeerCount() != 0 {
+		t.Fatalf("duplicate bootstrap alias starved outbound maintenance: maintPeers=%d altSeedPeers=%d aliasPeers=%d, want 2, 1, 0",
+			srvMaint.PeerCount(), srvAltSeed.PeerCount(), srvHybridOut.PeerCount())
+	}
+}
+
 func itoaPort(p uint16) string {
 	var buf [6]byte
 	i := len(buf)
