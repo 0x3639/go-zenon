@@ -32,6 +32,7 @@ var (
 	ErrTargetAddressMismatch = errors.New("pokos: Ed25519 seed does not derive target 0x00 address")
 	ErrExposedPubKeyMismatch = errors.New("pokos: expected exposed Ed25519 public key does not match seed")
 	ErrInvalidDestinationKey = errors.New("pokos: destination PQ key must be in {0x01, 0x02, 0x03, 0x81}")
+	ErrInvalidRescueRequest  = errors.New("pokos: ChainIdentifier, GenesisMomentumHash, SenderAddress, and SenderHeight must be non-zero")
 	ErrHybridForbiddenSunset = errors.New("pokos: hybrid 0x81 destination key is forbidden after LegacyCryptoSunsetSpork")
 	ErrSelfVerifyFailed      = errors.New("pokos: generated WHIR-SHA3-v1 R_PoKoS proof failed local self-verification")
 )
@@ -168,6 +169,12 @@ type RescueBundle struct {
 func BuildPoKoSRescue(edSeed32 [32]byte, newKey *wallet.PQKeyPair, req RescueRequest) (*RescueBundle, error) {
 	if newKey == nil || !newKey.Valid() {
 		return nil, ErrInvalidDestinationKey
+	}
+	if req.ChainIdentifier == 0 ||
+		req.GenesisMomentumHash == types.ZeroHash ||
+		req.SenderAddress == types.ZeroAddress ||
+		req.SenderHeight == 0 {
+		return nil, ErrInvalidRescueRequest
 	}
 	alg := newKey.AlgID()
 	if alg == crypto.AlgEd25519 || !crypto.IsSupportedUserAuthAlg(alg) {

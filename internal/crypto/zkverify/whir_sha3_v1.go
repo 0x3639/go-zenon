@@ -20,11 +20,12 @@ import (
 // p = 2^31 - 2^24 + 1):
 //   - Single query set deduplicated across multi-factor folding rounds (coset-bundled DEEP-FRI,
 //     not sumcheck/domain-resetting WHIR).
-//   - Soundness accounting distinguishes the unconditional proven BCIKS20 Johnson proximity-gap
-//     regime (~0.5 * LogBlowup bits/query + GrindingBits; ~143-144 classical / ~71-72 QROM bits at
-//     28 queries, blowup 2^8, 32-bit PoW, proximity parameter m >= 5) from the heuristic capacity
-//     regime (LogBlowup bits/query, whose general proximity-gaps conjecture up to 1 - rho was disproved
-//     in late 2025).
+//   - Soundness accounting distinguishes the proven BCIKS20 Theorem 8.3 finite-parameter Johnson
+//     proximity-gap query + PoW bound (at rate rho = 2^-8, 28 distinct coset queries, 32-bit PoW:
+//     m = 5 gives 3.8625 bits/query => 140.15 bits clearing the 140-bit consensus floor; m = 36 gives
+//     3.9801 bits/query => 143.44 classical query+PoW bits, ~71.7 bits after Grover square-root, with
+//     algebraic correlated-agreement error << 2^-150) from the heuristic capacity regime (LogBlowup
+//     bits/query, whose general proximity-gaps conjecture up to 1 - rho was disproved in late 2025).
 //   - Statistical zero-knowledge in the random-oracle model is achieved simultaneously when the caller
 //     supplies per-column random trace blinding rows (e.g. pokosBlindingRows = 497 in R_PoKoS) together
 //     with ProveWHIRStarkV1's built-in:
@@ -150,7 +151,7 @@ func (a *ArenaAlloc) Reset(mark int) {
 
 // AllocBytes carves n zeroed bytes out of the arena.
 func (a *ArenaAlloc) AllocBytes(n int) ([]byte, bool) {
-	if n < 0 || a.off+n > len(a.buf) {
+	if n < 0 || n > len(a.buf)-a.off {
 		return nil, false
 	}
 	if n == 0 {
@@ -170,10 +171,10 @@ func (a *ArenaAlloc) AllocUint32(n int) ([]uint32, bool) {
 	if n == 0 {
 		return nil, true
 	}
-	byteLen := n * 4
-	if a.off+byteLen > len(a.buf) {
+	if n > (len(a.buf)-a.off)/4 {
 		return nil, false
 	}
+	byteLen := n * 4
 	ptr := (*uint32)(unsafe.Pointer(&a.buf[a.off]))
 	a.off += byteLen
 	s := unsafe.Slice(ptr, n)
@@ -189,10 +190,10 @@ func (a *ArenaAlloc) AllocElems(n int) ([]Elem, bool) {
 	if n == 0 {
 		return nil, true
 	}
-	byteLen := n * 4
-	if a.off+byteLen > len(a.buf) {
+	if n > (len(a.buf)-a.off)/4 {
 		return nil, false
 	}
+	byteLen := n * 4
 	ptr := (*Elem)(unsafe.Pointer(&a.buf[a.off]))
 	a.off += byteLen
 	s := unsafe.Slice(ptr, n)
@@ -208,10 +209,10 @@ func (a *ArenaAlloc) AllocExtElems(n int) ([]ExtElem, bool) {
 	if n == 0 {
 		return nil, true
 	}
-	byteLen := n * 32
-	if a.off+byteLen > len(a.buf) {
+	if n > (len(a.buf)-a.off)/32 {
 		return nil, false
 	}
+	byteLen := n * 32
 	ptr := (*ExtElem)(unsafe.Pointer(&a.buf[a.off]))
 	a.off += byteLen
 	s := unsafe.Slice(ptr, n)
@@ -227,10 +228,10 @@ func (a *ArenaAlloc) AllocHashes32(n int) ([][32]byte, bool) {
 	if n == 0 {
 		return nil, true
 	}
-	byteLen := n * 32
-	if a.off+byteLen > len(a.buf) {
+	if n > (len(a.buf)-a.off)/32 {
 		return nil, false
 	}
+	byteLen := n * 32
 	ptr := (*[32]byte)(unsafe.Pointer(&a.buf[a.off]))
 	a.off += byteLen
 	s := unsafe.Slice(ptr, n)
@@ -310,6 +311,10 @@ func validateVKDescriptor(vk *VKDescriptor, requireConsensus bool) error {
 	if vk.NumCols == 0 || vk.NumQuotientChunks == 0 || vk.MaxConstraintDeg == 0 {
 		return ErrInvalidVKDescriptor
 	}
+	logL := bits.Len(uint(vk.NumQuotientChunks))
+	if int(vk.LogTraceLen)+logL > KoalaBearTwoAdicity {
+		return ErrInvalidVKDescriptor
+	}
 	if int(vk.NumQuotientChunks)+1 < int(vk.MaxConstraintDeg) {
 		// With degree shaving by at least 1, degree-D_max constraints produce deg(Q) < (D_max-1)*N
 		// or D_max*N without shaving; require NumQuotientChunks >= MaxConstraintDeg - 1 and >= 1.
@@ -336,14 +341,35 @@ func validateVKDescriptor(vk *VKDescriptor, requireConsensus bool) error {
 	if uint32(vk.NumQueries)*2 > m1 {
 		return ErrInvalidVKDescriptor
 	}
-	// At least TraceRoot + QuotientRoot are queried at NumQueries each; reject obviously impossible query counts.
-	if int(vk.NumQueries)*2 > MaxTotalMerkleQueries {
+	// Ensure cumulative Merkle openings and minimum fixed wire footprint can fit within protocol caps.
+	minTotalQueries := int(vk.NumQueries) * 2 // TraceRoot + QuotientRoot
+	minCurQ := int(vk.NumQueries)
+	minFoldSaltBytes := 0
+	for r := 1; r < len(vk.FoldingFactors); r++ {
+		fr := 1 << vk.FoldingFactors[r]
+		minCurQ = (minCurQ + fr - 1) >> vk.FoldingFactors[r]
+		minTotalQueries += minCurQ
+		minFoldSaltBytes += minCurQ * MerkleLeafSaltBytes
+	}
+	if minTotalQueries > MaxTotalMerkleQueries {
 		return ErrInvalidVKDescriptor
 	}
 	if len(vk.PublicInputDomain) > 0xffff || len(vk.AIRTag) == 0 || len(vk.AIRTag) > 0xffff {
 		return ErrInvalidVKDescriptor
 	}
 	if vk.RawPublicInputsLen > MaxSingleProofWitnessBytes {
+		return ErrInvalidVKDescriptor
+	}
+	f0 := 1 << vk.FoldingFactors[0]
+	w := int(vk.NumCols)
+	dPlusMask := int(vk.NumQuotientChunks) + 1
+	dFinal := 1 << uint(int(vk.LogTraceLen)-sumFold)
+	traceLeafLen := PackedBaseBytesLen(f0*w) + MerkleLeafSaltBytes
+	quotLeafLen := f0*dPlusMask*32 + MerkleLeafSaltBytes
+	minFixedWireBytes := 2 + int(vk.RawPublicInputsLen) + 32 + 32 + (2*w+dPlusMask)*32 +
+		(len(vk.FoldingFactors)-1)*32 + dFinal*32 + 8 +
+		int(vk.NumQueries)*(traceLeafLen+quotLeafLen) + minFoldSaltBytes
+	if minFixedWireBytes > MaxSingleProofWitnessBytes {
 		return ErrInvalidVKDescriptor
 	}
 	if requireConsensus {
@@ -1324,21 +1350,31 @@ func merkleMultiProofByteLen(numLeaves uint32, indices []uint32, scratchPos []ui
 	return siblings * 32
 }
 
+// maxPoWFilterRejects bounds how many valid-PoW nonces minePoWNonceParallel will reject via
+// acceptNonce before aborting cleanly instead of spinning forever on an over-budget proof configuration.
+const maxPoWFilterRejects = 4096
+
 // minePoWNonceParallel mines an 8-byte nonce satisfying grindingBits leading zero bits on
 // SHA3-256("zenon-whir-pow:v1" || powChallenge[32] || be_u64(nonce)) across runtime.NumCPU() workers,
 // additionally filtering PoW solutions via acceptNonce (if non-nil) so the resulting proofWire never
 // exceeds MaxSingleProofWitnessBytes or MaxTotalMerkleQueries.
-func minePoWNonceParallel(powChallenge [32]byte, grindingBits uint8, acceptNonce func([8]byte) bool) [8]byte {
+func minePoWNonceParallel(powChallenge [32]byte, grindingBits uint8, acceptNonce func([8]byte) bool) ([8]byte, bool) {
 	var zeroNonce [8]byte
 	if grindingBits == 0 {
-		return zeroNonce
+		if acceptNonce != nil && !acceptNonce(zeroNonce) {
+			return zeroNonce, false
+		}
+		return zeroNonce, true
 	}
 	workers := runtime.NumCPU()
 	if workers < 1 {
 		workers = 1
 	}
 
+	var stop atomic.Bool
 	var found atomic.Bool
+	var filterMu sync.Mutex
+	var filterRejects uint32
 	var winner atomic.Uint64
 	var wg sync.WaitGroup
 	wg.Add(workers)
@@ -1355,7 +1391,7 @@ func minePoWNonceParallel(powChallenge [32]byte, grindingBits uint8, acceptNonce
 			copy(buf[prefixLen:prefixLen+32], powChallenge[:])
 			localIter := 0
 			for {
-				if (localIter&0x3ff) == 0 && found.Load() {
+				if (localIter&0x3ff) == 0 && stop.Load() {
 					return
 				}
 				localIter++
@@ -1363,22 +1399,51 @@ func minePoWNonceParallel(powChallenge [32]byte, grindingBits uint8, acceptNonce
 				copy(buf[prefixLen+32:], candBytes[:])
 				digest := sha3.Sum256(buf[:])
 				if checkPoWHashLeadingZeros(digest, grindingBits) {
-					if acceptNonce == nil || acceptNonce(candBytes) {
+					if acceptNonce == nil {
 						if found.CompareAndSwap(false, true) {
 							winner.Store(cur)
+							stop.Store(true)
 						}
 						return
 					}
+					filterMu.Lock()
+					if stop.Load() {
+						filterMu.Unlock()
+						return
+					}
+					if acceptNonce(candBytes) {
+						found.Store(true)
+						winner.Store(cur)
+						stop.Store(true)
+						filterMu.Unlock()
+						return
+					}
+					filterRejects++
+					exhausted := filterRejects >= maxPoWFilterRejects
+					if exhausted {
+						stop.Store(true)
+					}
+					filterMu.Unlock()
+					if exhausted {
+						return
+					}
 				}
-				cur += stride
+				next := cur + stride
+				if next < cur {
+					return
+				}
+				cur = next
 			}
 		}(start, step)
 	}
 	wg.Wait()
 
+	if !found.Load() {
+		return zeroNonce, false
+	}
 	var out [8]byte
 	binary.BigEndian.PutUint64(out[:], winner.Load())
-	return out
+	return out, true
 }
 
 // bufferedFieldRNG buffers CSPRNG reads from an io.Reader for unbiased KoalaBear^8 polynomial masking and leaf salting.
@@ -1543,18 +1608,24 @@ func proveWHIRStarkV1Core(
 	if workerCnt > w {
 		workerCnt = w
 	}
+	var traceTransformFailed atomic.Bool
 	traceWG.Add(workerCnt)
 	for wid := 0; wid < workerCnt; wid++ {
 		go func() {
 			defer traceWG.Done()
 			for j := range colCh {
 				copy(traceCoeffs[j], traceCols[j])
-				INTTBase(traceCoeffs[j])
-				CosetLDEBase(traceCoeffs[j], KoalaBearCosetShift, int(vk.LogBlowup), traceLDENat[j])
+				if !INTTBase(traceCoeffs[j]) ||
+					!CosetLDEBase(traceCoeffs[j], KoalaBearCosetShift, int(vk.LogBlowup), traceLDENat[j]) {
+					traceTransformFailed.Store(true)
+				}
 			}
 		}()
 	}
 	traceWG.Wait()
+	if traceTransformFailed.Load() {
+		return nil, ErrInvalidVKDescriptor
+	}
 
 	// 2. Build bit-reversed coset-bundled, 128-bit-salted TraceRoot by streaming leaf hashes (M_1 = M_0 / F_0 leaves).
 	k0 := vk.FoldingFactors[0]
@@ -1566,10 +1637,10 @@ func proveWHIRStarkV1Core(
 	traceLeafBytesLen := tracePackedBytesLen + MerkleLeafSaltBytes
 
 	traceSalts := make([]byte, m1*MerkleLeafSaltBytes)
+	defer clear(traceSalts)
 	if err := rng.readBytes(traceSalts); err != nil {
 		return nil, err
 	}
-	defer clear(traceSalts)
 
 	traceLeafHashes := make([][32]byte, m1)
 	chunkSize := (m1 + numWorkers - 1) / numWorkers
@@ -1620,6 +1691,9 @@ func proveWHIRStarkV1Core(
 	lFactor := 1 << uint(logL)
 	quotEvalSize := n << uint(logL)
 	cEvals := make([]ExtElem, quotEvalSize)
+	defer func() {
+		clear(cEvals)
+	}()
 
 	if logL <= int(vk.LogBlowup) && vk.EvalAIRCoset != nil {
 		stride := 1 << uint(int(vk.LogBlowup)-logL)
@@ -1636,15 +1710,25 @@ func proveWHIRStarkV1Core(
 			stride = 1 << uint(int(vk.LogBlowup)-logL)
 		} else {
 			quotTrace = make([][]Elem, w)
+			defer func() {
+				for j := range quotTrace {
+					clear(quotTrace[j])
+				}
+			}()
 			for j := 0; j < w; j++ {
 				quotTrace[j] = make([]Elem, quotEvalSize)
-				CosetLDEBase(traceCoeffs[j], KoalaBearCosetShift, logL, quotTrace[j])
+				if !CosetLDEBase(traceCoeffs[j], KoalaBearCosetShift, logL, quotTrace[j]) {
+					return nil, ErrInvalidVKDescriptor
+				}
 			}
 		}
 		gQuot, _ := TwoAdicGenerator(logN + logL)
 		var scratchBuf [VerifierArenaBytes]byte
+		defer clear(scratchBuf[:])
 		tCurr := make([]ExtElem, w)
 		tNext := make([]ExtElem, w)
+		defer clear(tCurr)
+		defer clear(tNext)
 		xCur := KoalaBearCosetShift
 		for u := 0; u < quotEvalSize; u++ {
 			uNext := (u + lFactor) % quotEvalSize
@@ -1681,7 +1765,9 @@ func proveWHIRStarkV1Core(
 	}
 
 	// Recover Q(X) coefficients via INTTExt + un-shift by KoalaBearCosetShift^-i, verifying deg(Q) < (D-1)*stride + N!
-	INTTExt(cEvals)
+	if !INTTExt(cEvals) {
+		return nil, ErrInvalidVKDescriptor
+	}
 	shiftInv, _ := KoalaBearCosetShift.Inv()
 	sInvPow := Elem(1)
 	for i := 0; i < quotEvalSize; i++ {
@@ -1704,6 +1790,11 @@ func proveWHIRStarkV1Core(
 	// sum_{k=0}^{D-1} X^{k*S} Q_k(X) == Q(X) is preserved identically while blinding opened chunks (M-1 Gap 1),
 	// and sample an independent uniform degree-<N DEEP masking polynomial M(X) (M-1 Gap 2).
 	quotAndMaskCoeffs := make([][]ExtElem, dPlusMask)
+	defer func() {
+		for k := range quotAndMaskCoeffs {
+			clear(quotAndMaskCoeffs[k])
+		}
+	}()
 	for k := 0; k < d; k++ {
 		quotAndMaskCoeffs[k] = make([]ExtElem, n)
 		if k < d-1 {
@@ -1725,6 +1816,7 @@ func proveWHIRStarkV1Core(
 		}
 	}
 	maskCoeffs := make([]ExtElem, n)
+	quotAndMaskCoeffs[d] = maskCoeffs
 	for i := 0; i < n; i++ {
 		mElem, rndErr := rng.nextExtElem()
 		if rndErr != nil {
@@ -1732,12 +1824,6 @@ func proveWHIRStarkV1Core(
 		}
 		maskCoeffs[i] = mElem
 	}
-	quotAndMaskCoeffs[d] = maskCoeffs
-	defer func() {
-		for k := range quotAndMaskCoeffs {
-			clear(quotAndMaskCoeffs[k])
-		}
-	}()
 
 	quotLDEBitRev := make([][]ExtElem, dPlusMask)
 	defer func() {
@@ -1745,6 +1831,7 @@ func proveWHIRStarkV1Core(
 			clear(quotLDEBitRev[k])
 		}
 	}()
+	var quotTransformFailed atomic.Bool
 	var quotWG sync.WaitGroup
 	quotWG.Add(dPlusMask)
 	for k := 0; k < dPlusMask; k++ {
@@ -1753,22 +1840,28 @@ func proveWHIRStarkV1Core(
 			defer quotWG.Done()
 			ldeNat := make([]ExtElem, m0)
 			defer clear(ldeNat)
-			CosetLDEExt(quotAndMaskCoeffs[chunkIdx], KoalaBearCosetShift, int(vk.LogBlowup), ldeNat)
+			if !CosetLDEExt(quotAndMaskCoeffs[chunkIdx], KoalaBearCosetShift, int(vk.LogBlowup), ldeNat) {
+				quotTransformFailed.Store(true)
+				return
+			}
 			for u := 0; u < m0; u++ {
 				quotLDEBitRev[chunkIdx][BitReverse(uint32(u), logM0)] = ldeNat[u]
 			}
 		}(k)
 	}
 	quotWG.Wait()
+	if quotTransformFailed.Load() {
+		return nil, ErrInvalidVKDescriptor
+	}
 	clear(cEvals)
 	cEvals = nil
 
 	// Build bit-reversed coset-bundled, 128-bit-salted QuotientRoot by streaming leaf hashes (LOW-4).
 	quotSalts := make([]byte, m1*MerkleLeafSaltBytes)
+	defer clear(quotSalts)
 	if err := rng.readBytes(quotSalts); err != nil {
 		return nil, err
 	}
-	defer clear(quotSalts)
 	quotBundleElems := f0 * dPlusMask
 	quotDataBytesLen := quotBundleElems * 32
 	quotLeafBytesLen := quotDataBytesLen + MerkleLeafSaltBytes
@@ -1811,8 +1904,20 @@ func proveWHIRStarkV1Core(
 	quotientRoot := quotTree.Root()
 	tr.absorb(fsTagQuotientRoot, quotientRoot[:])
 
-	// 4. Squeeze OOD point z and evaluate traceCurr[j] = T_j(z), traceNext[j] = T_j(z*omega), quotAtZ[k] = Q_k(z), maskAtZ = M(z).
+	// 4. Squeeze OOD point z (enforcing z not in H U D_LDE matching verifier Step 3) and evaluate
+	// traceCurr[j] = T_j(z), traceNext[j] = T_j(z*omega), quotAtZ[k] = Q_k(z), maskAtZ = M(z).
 	z, _ := tr.squeezeExtElem(fsTagOODPointZ)
+	zPowN := z.Pow(uint64(n))
+	if zPowN == ExtOne() {
+		return nil, errors.New("zkverify: OOD challenge z collided with trace subgroup H")
+	}
+	zPowM0 := zPowN
+	for b := uint8(0); b < vk.LogBlowup; b++ {
+		zPowM0 = zPowM0.Sqr()
+	}
+	if zPowM0 == ExtFromBase(KoalaBearCosetShift.Pow(uint64(m0))) {
+		return nil, errors.New("zkverify: OOD challenge z collided with evaluation coset D_LDE")
+	}
 	omega, _ := TwoAdicGenerator(logN)
 	zNext := z.ScaleBase(omega)
 
@@ -1842,6 +1947,8 @@ func proveWHIRStarkV1Core(
 		traceCurr[j] = accC
 		traceNext[j] = accN
 	}
+	clear(zPows)
+	clear(zNextPows)
 	for k := 0; k < d; k++ {
 		quotAtZ[k] = EvalPolyExt(quotAndMaskCoeffs[k], z)
 	}
@@ -1851,7 +1958,6 @@ func proveWHIRStarkV1Core(
 	if enforceSelfChecks {
 		var checkBuf [VerifierArenaBytes]byte
 		cAtZ, airOK := vk.EvalAIR(z, traceCurr, traceNext, alpha, rawPublicInputs, checkBuf[:])
-		zPowN := z.Pow(uint64(n))
 		zPowStride := zPowN
 		if bOverlap != 0 {
 			zPowStride = z.Pow(uint64(qStride))
@@ -1889,6 +1995,8 @@ func proveWHIRStarkV1Core(
 
 	polyAtZ := make([]ExtElem, n)
 	polyAtZNext := make([]ExtElem, n)
+	defer clear(polyAtZ)
+	defer clear(polyAtZNext)
 	for j := 0; j < w; j++ {
 		gj := gammaPows[j]
 		gwj := gammaPows[w+j]
@@ -1909,27 +2017,49 @@ func proveWHIRStarkV1Core(
 
 	qDivZ := make([]ExtElem, n)
 	qDivZNext := make([]ExtElem, n)
+	defer clear(qDivZ)
+	defer clear(qDivZNext)
 	ruffiniDivideExt(polyAtZ, z, qDivZ)
 	ruffiniDivideExt(polyAtZNext, zNext, qDivZNext)
+	clear(polyAtZ)
+	clear(polyAtZNext)
 
 	f0Coeffs := make([]ExtElem, n)
+	defer clear(f0Coeffs)
 	for i := 0; i < n; i++ {
 		f0Coeffs[i] = qDivZ[i].Add(qDivZNext[i])
 	}
+	clear(qDivZ)
+	clear(qDivZNext)
 
 	// Evaluate f_0(X) on D_LDE and permute to bit-reversed order.
 	f0LDENat := make([]ExtElem, m0)
-	CosetLDEExt(f0Coeffs, KoalaBearCosetShift, int(vk.LogBlowup), f0LDENat)
+	defer clear(f0LDENat)
+	if !CosetLDEExt(f0Coeffs, KoalaBearCosetShift, int(vk.LogBlowup), f0LDENat) {
+		return nil, ErrInvalidVKDescriptor
+	}
+	clear(f0Coeffs)
 	curEvalBitRev := make([]ExtElem, m0)
+	f0EvalBitRev := curEvalBitRev
+	defer clear(f0EvalBitRev)
 	for u := 0; u < m0; u++ {
 		curEvalBitRev[BitReverse(uint32(u), logM0)] = f0LDENat[u]
 	}
+	clear(f0LDENat)
 
 	// 6. Execute DEEP-FRI folding rounds r = 0 .. R-1 with 128-bit salted intermediate FoldTrees.
 	numRounds := len(vk.FoldingFactors)
 	foldTrees := make([]*MerkleTree, numRounds-1)
 	foldSalts := make([][]byte, numRounds-1)
 	foldEvalArrays := make([][]ExtElem, numRounds) // foldEvalArrays[r] holds bit-reversed f_{r+1} on D_{r+1}
+	defer func() {
+		for i := range foldSalts {
+			clear(foldSalts[i])
+		}
+		for i := range foldEvalArrays {
+			clear(foldEvalArrays[i])
+		}
+	}()
 
 	curShift := KoalaBearCosetShift
 	curLogM := logM0
@@ -1961,10 +2091,10 @@ func proveWHIRStarkV1Core(
 			fNext := 1 << kNext
 			numBundles := nextM >> kNext
 			salts := make([]byte, numBundles*MerkleLeafSaltBytes)
+			foldSalts[r] = salts
 			if err := rng.readBytes(salts); err != nil {
 				return nil, err
 			}
-			foldSalts[r] = salts
 			dataLen := fNext * 32
 			leafLen := dataLen + MerkleLeafSaltBytes
 			leaves := make([][]byte, numBundles)
@@ -1978,6 +2108,7 @@ func proveWHIRStarkV1Core(
 				leaves[b] = leaf
 			}
 			tree, treeErr := BuildMerkleTree(leaves)
+			clear(backing)
 			if treeErr != nil {
 				return nil, treeErr
 			}
@@ -1994,10 +2125,13 @@ func proveWHIRStarkV1Core(
 	// Recover final explicit polynomial coefficients finalCoeffs[0..d_final-1] on D_R.
 	mFinal := 1 << uint(curLogM)
 	finalNat := make([]ExtElem, mFinal)
+	defer clear(finalNat)
 	for b := 0; b < mFinal; b++ {
 		finalNat[BitReverse(uint32(b), curLogM)] = curEvalBitRev[b]
 	}
-	INTTExt(finalNat)
+	if !INTTExt(finalNat) {
+		return nil, ErrInvalidVKDescriptor
+	}
 	finalShiftInv, _ := curShift.Inv()
 	fInvPow := Elem(1)
 	for i := 0; i < mFinal; i++ {
@@ -2023,6 +2157,9 @@ func proveWHIRStarkV1Core(
 	numQ := int(vk.NumQueries)
 	fixedWireBytes := 2 + len(rawPublicInputs) + 32 + 32 + len(oodBytes) + (numRounds-1)*32 + len(finalBytes) + 8 +
 		numQ*(traceLeafBytesLen+quotLeafBytesLen)
+	if fixedWireBytes > MaxSingleProofWitnessBytes {
+		return nil, fmt.Errorf("%w: fixed proof header/openings %d > %d", ErrProofExceedsSizeCap, fixedWireBytes, MaxSingleProofWitnessBytes)
+	}
 	prePoWTranscript := tr
 	acceptNonce := func(candNonce [8]byte) bool {
 		tmpTr := prePoWTranscript
@@ -2059,7 +2196,10 @@ func proveWHIRStarkV1Core(
 		return wireBytes <= MaxSingleProofWitnessBytes
 	}
 
-	nonceBytes := minePoWNonceParallel(tr.state, vk.GrindingBits, acceptNonce)
+	nonceBytes, powFound := minePoWNonceParallel(tr.state, vk.GrindingBits, acceptNonce)
+	if !powFound {
+		return nil, fmt.Errorf("%w: unable to satisfy wire/query caps within PoW search budget", ErrProofExceedsSizeCap)
+	}
 	if !tr.verifyAndAbsorbPoW(nonceBytes[:], vk.GrindingBits) {
 		return nil, errors.New("zkverify: internal PoW verification failure")
 	}

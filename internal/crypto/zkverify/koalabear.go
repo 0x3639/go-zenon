@@ -3,7 +3,23 @@ package zkverify
 import (
 	"encoding/binary"
 	"math/bits"
+	"unsafe"
 )
+
+func slicesOverlap[T any](a, b []T) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	elemSize := unsafe.Sizeof(a[0])
+	if elemSize == 0 {
+		return false
+	}
+	aStart := uintptr(unsafe.Pointer(&a[0]))
+	bStart := uintptr(unsafe.Pointer(&b[0]))
+	aEnd := aStart + uintptr(len(a))*elemSize
+	bEnd := bStart + uintptr(len(b))*elemSize
+	return aStart < bEnd && bStart < aEnd
+}
 
 const (
 	// KoalaBearPrime is p = 2^31 - 2^24 + 1 = 2130706433 (p - 1 = 127 * 2^24).
@@ -681,11 +697,18 @@ func INTTExt(a []ExtElem) bool {
 
 // CosetLDEBase evaluates a degree-<len(coeffs) base-field polynomial on the shifted coset
 // D_LDE = {shift * g^j : j = 0 .. M-1} where M = len(coeffs) << logBlowup, writing natural-order
-// evaluations into out (len(out) == M).
+// evaluations into out (len(out) == M; out must not alias coeffs).
 func CosetLDEBase(coeffs []Elem, shift Elem, logBlowup int, out []Elem) bool {
 	n := len(coeffs)
-	m := n << uint(logBlowup)
-	if n == 0 || (n&(n-1)) != 0 || logBlowup < 0 || len(out) != m {
+	if n == 0 || (n&(n-1)) != 0 || logBlowup < 0 || logBlowup > KoalaBearTwoAdicity {
+		return false
+	}
+	logM := bits.TrailingZeros(uint(n)) + logBlowup
+	if logM > KoalaBearTwoAdicity {
+		return false
+	}
+	m := 1 << uint(logM)
+	if len(out) != m || slicesOverlap(coeffs, out) {
 		return false
 	}
 	clear(out)
@@ -697,11 +720,19 @@ func CosetLDEBase(coeffs []Elem, shift Elem, logBlowup int, out []Elem) bool {
 	return NTTBase(out)
 }
 
-// CosetLDEExt evaluates a degree-<len(coeffs) extension-field polynomial on D_LDE = shift * G.
+// CosetLDEExt evaluates a degree-<len(coeffs) extension-field polynomial on D_LDE = shift * G
+// (out must not alias coeffs).
 func CosetLDEExt(coeffs []ExtElem, shift Elem, logBlowup int, out []ExtElem) bool {
 	n := len(coeffs)
-	m := n << uint(logBlowup)
-	if n == 0 || (n&(n-1)) != 0 || logBlowup < 0 || len(out) != m {
+	if n == 0 || (n&(n-1)) != 0 || logBlowup < 0 || logBlowup > KoalaBearTwoAdicity {
+		return false
+	}
+	logM := bits.TrailingZeros(uint(n)) + logBlowup
+	if logM > KoalaBearTwoAdicity {
+		return false
+	}
+	m := 1 << uint(logM)
+	if len(out) != m || slicesOverlap(coeffs, out) {
 		return false
 	}
 	clear(out)
@@ -835,13 +866,16 @@ type DegreeShaver struct {
 
 // NewDegreeShaver constructs a DegreeShaver for domain size 2^logN and shave count K (0 <= K < N).
 func NewDegreeShaver(logN, k int) *DegreeShaver {
-	n := 1 << uint(logN)
-	if k <= 0 {
-		return &DegreeShaver{N: n, K: 0}
-	}
 	omega, ok := TwoAdicGenerator(logN)
-	if !ok || k >= n {
+	if !ok {
 		panic("zkverify: invalid DegreeShaver parameters")
+	}
+	n := 1 << uint(logN)
+	if k < 0 || k >= n {
+		panic("zkverify: invalid DegreeShaver parameters")
+	}
+	if k == 0 {
+		return &DegreeShaver{N: n, K: 0}
 	}
 	omegaInv, _ := omega.Inv()
 	nInv, _ := Elem(uint32(n)).Inv()
@@ -901,9 +935,12 @@ func NewDegreeShaver(logN, k int) *DegreeShaver {
 }
 
 // ShaveColumn solves for evals[N-K .. N-1] in-place and returns the resulting INTT polynomial
-// coefficients coeffs[0 .. N-1] with coeffs[N-K .. N-1] == 0.
+// coefficients coeffs[0 .. N-1] with coeffs[N-K .. N-1] == 0 (coeffsOut must not alias evals).
 func (ds *DegreeShaver) ShaveColumn(evals []Elem, coeffsOut []Elem) {
 	n, k := ds.N, ds.K
+	if len(evals) != n || len(coeffsOut) != n || slicesOverlap(evals, coeffsOut) {
+		panic("zkverify: invalid ShaveColumn slice dimensions or aliasing")
+	}
 	if k == 0 {
 		copy(coeffsOut, evals)
 		INTTBase(coeffsOut)

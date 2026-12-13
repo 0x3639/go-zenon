@@ -14,7 +14,8 @@ import (
 //
 // Security Ceiling Note (L-9):
 //   - When HasExposedPK == 0x01 (EXPOSED), R_PoKoS binds the full 32-byte ExpectedPubKeyA (256-bit
-//     classical / ~128-bit Grover preimage target on seed32 -> SHA-512 -> [s]B == ExpectedPubKeyA).
+//     seed32 preimage -> SHA-512 -> 251-bit RFC 8032 clamped scalar space [s]B == ExpectedPubKeyA,
+//     ~125-128-bit Grover / Pollard-rho security ceiling on Ed25519 key recovery).
 //   - When HasExposedPK == 0x00 (UNEXPOSED), legacy Zenon 0x00 addresses retain only 19 bytes (152 bits)
 //     of SHA3-256(pubKey_A), imposing an inherent 2^152 classical / ~2^76 Grover preimage ceiling from
 //     the legacy address format itself. Consensus validation (AuthRegistryContract) MUST enforce
@@ -24,7 +25,7 @@ type PoKoSPublicInputs struct {
 	ChainIdentifier uint64
 	TargetAddress   [20]byte // TargetAddress[0] MUST be 0x00 (legacy Ed25519 user address class)
 	HasExposedPK    uint8    // 0x00 (UNEXPOSED) or 0x01 (EXPOSED)
-	ExpectedPubKeyA [32]byte // [32]byte{0} iff HasExposedPK == 0x00; exact 32B Ed25519 PK iff 0x01
+	ExpectedPubKeyA [32]byte // [32]byte{0} iff HasExposedPK == 0x00; non-zero 32B Ed25519 PK iff 0x01
 	PopDigest       [32]byte // SHA3-256 of exact 179B zenon-auth-pop:v3 preimage
 }
 
@@ -37,7 +38,7 @@ func ValidatePoKoSPublicInputs(pi PoKoSPublicInputs) bool {
 	case 0x00:
 		return pi.ExpectedPubKeyA == ([32]byte{})
 	case 0x01:
-		return true
+		return pi.ExpectedPubKeyA != ([32]byte{})
 	default:
 		return false
 	}
@@ -128,12 +129,15 @@ func newPoKoSVKDescriptor(grindingBits uint8) *VKDescriptor {
 // (including the full compiled R_PoKoS constraint-system digest, M-2).
 const ExpectedVKeyCommitmentRPoKoSV1Hex = "6351ebabcddf45393dd35a6e8cdfeb1e1a93249567ccc499af88fc78d1bebf3c"
 
-// ExpectedPoKoSConstraintCount and ExpectedPoKoSGateSemanticsDigestHex pin the exact gate-equation
-// semantics of evalPoKoSConstraintsCore / evalPoKoSConstraintsExt at startup (LOW-1), ensuring any
+// ExpectedPoKoSConstraintCount (HasExposedPK == 1; Unexposed HasExposedPK == 0 emits 32 fewer
+// ExpectedPubKeyA byte-equality equations, i.e., ExpectedPoKoSUnexposedConstraintCount = 58115)
+// and ExpectedPoKoSGateSemanticsDigestHex pin the exact gate-equation semantics of
+// evalPoKoSConstraintsCore / evalPoKoSConstraintsExt at startup (LOW-1), ensuring any
 // modification to pokos_eval.go fails closed immediately even if schedule tables are unchanged.
 const (
-	ExpectedPoKoSConstraintCount        = 58147
-	ExpectedPoKoSGateSemanticsDigestHex = "062c2aee1f7f3557db2d1d46802b07b7f0c301df44a26399ee956a8e2988d13f"
+	ExpectedPoKoSConstraintCount          = 58147
+	ExpectedPoKoSUnexposedConstraintCount = 58115
+	ExpectedPoKoSGateSemanticsDigestHex   = "062c2aee1f7f3557db2d1d46802b07b7f0c301df44a26399ee956a8e2988d13f"
 )
 
 // computePoKoSGateSemanticsDigest evaluates both the base-field constraint vector and full KoalaBear^8

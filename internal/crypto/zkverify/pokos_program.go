@@ -31,26 +31,27 @@ const (
 	pokosQuotientChunkOverlap = 64 // B_Q = 64 >= 28*2 + 1 = 57 opened points for exact Gap-1 quotient chunk ZK
 	pokosLogBlowup            = 8  // B = 256 (logM0 = 22 <= 24)
 	// pokosNumQueries = 28 coset bundles (56 LDE points) at blowup 2^8 + 32-bit PoW grinding:
-	//   - Unconditional proven Johnson bound (BCIKS20 with proximity parameter m >= 5, ~3.98-4.0 bits/query
-	//     after proximity loss): ~143-144 classical bits (~71-72 QROM bits), clearing the 140-bit floor.
+	//   - BCIKS20 Theorem 8.3 finite-parameter Johnson query + PoW bound (proximity slack m >= 5:
+	//     m=5 -> 3.8625 bits/query = 140.15 bits clearing the 140-bit floor; m=36 -> 3.9801 bits/query
+	//     = 143.44 classical query+PoW bits, ~71.7 bits after Grover square-root).
 	//   - Heuristic capacity bound (28 * 8 + 32): 256 classical bits (fits under the 128 KiB wire cap).
 	pokosNumQueries   = 28
-	pokosBlindingRows = 497 // 497 >> 128 base-field functionals revealed across 56 LDE points + (z, z*omega)
+	pokosBlindingRows = 497 // 497 >> 128 base-field functionals revealed across 56 LDE points + 56 shifted points + (z, z*omega)
 	pokosShaveRows    = 80  // deg(T_j) <= N - 81 => deg(Q) <= 4N - 245 < 4N - 193 (overlap stride N - 64)
 
 	// Stage 1/2/4 register layout:
 	//   col[0..89]   : 30 x 64-bit words W_0..W_29 stored as (22, 22, 20)-bit limbs
-	//   col[81..89]  : CB[0..8] (9 carry bits on Stage 1 mod-2^64 addition rows; W_27..W_29 unused in Stage 1)
+	//   col[81..89]  : CB[0..8] (9 carry bits on Stage 1/2 mod-2^64 addition rows; W_27..W_29 unused in Stage 1/2)
 	//   col[90..155] : B[0..65] (66 boolean bits: full 64-bit bus B[0..63] or triple-22-bit bus B[0..21], B[22..43], B[44..65])
-	//   col[156..177]: 0 on Stage 1/2/4 rows
+	//   col[156..177]: 0 on Stage 1/2 rows; on Stage 4 rows col[156..158] holds scratch wordT (W_52) and col[159..177] == 0
 	pokosColCBBase = 81
 	pokosColBBase  = 90
 
 	// Stage 3 (Ed25519 5-bit windowed [s]B) register layout:
-	//   col[0..31]   : R0[0..31] (32 little-endian bytes)
-	//   col[32..63]  : R1[0..31] (32 little-endian bytes)
-	//   col[64..95]  : R2[0..31] (32 little-endian bytes)
-	//   col[96..127] : R3[0..31] (32 little-endian bytes)
+	//   col[0..31]   : R0[0..31] (32 little-endian limbs: [0..255] after ModOp, [0..510] or [127..765] after Prep1/Prep2)
+	//   col[32..63]  : R1[0..31] (32 little-endian limbs: [0..255] after ModOp, [127..765] or [0..510] after Prep1/Prep2)
+	//   col[64..95]  : R2[0..31] (32 little-endian bytes [0..255], R2[31] in [0..127])
+	//   col[96..127] : R3[0..31] (32 little-endian bytes [0..255], R3[31] in [0..127])
 	//   col[128..136]: sc[0..8]  (9 x 30-bit scalar limbs, 6 x 5-bit windows per limb)
 	//   col[137..141]: wb[0..4]  (5 current window bits b0..b4)
 	//   col[142..146]: wp[0..4]  (5 degree-2 product bits: b0*b1, b2*b3, b2*b4, b3*b4, b2*b3*b4)
@@ -166,10 +167,10 @@ const (
 	opClamp2 // unpack W_2 (H2 BE), byte-swap -> W_6
 	opClamp3 // unpack W_3 (H3 BE), byte-swap + clamp top byte (&= 127, |= 64) -> W_7
 
-	opScalarPack0 // unpack W_4 -> sc[0], sc[1], hold4 in col[137]
-	opScalarPack1 // unpack W_5 -> sc[2], sc[3], hold8 in col[137]
-	opScalarPack2 // unpack W_6 -> sc[4], sc[5], hold12 in col[137]
-	opScalarPack3 // unpack W_7 -> sc[6], sc[7], sc[8], init Stage 3 (R0=0, R1=1, R2=0, R3=0)
+	opScalarPack0 // unpack W_4 -> sc[0..1] in col[24,27], hold4 in col[51]
+	opScalarPack1 // unpack W_5 -> sc[2..3] in col[30,33], hold8 in col[51]
+	opScalarPack2 // unpack W_6 -> sc[4..5] in col[36,39], hold12 in col[51]
+	opScalarPack3 // unpack W_7 -> sc[6..8], move sc[0..8] to col[128..136], init Stage 3 (R0=0, R1=1, R2=0, R3=0)
 
 	opEdWinShiftInLimb  // unpack sc[0] -> wb, wp, sc[0] >>= 5
 	opEdWinShiftNextReg // unpack sc[0] -> wb, wp, sc[0..7] = sc[1..8], sc[8] = 0
@@ -187,10 +188,10 @@ const (
 
 	opCheckExpectedPK // conditional HasExposedPK * (R0[0..31] - ExpectedPubKeyA[0..31]) == 0; transition packs Keccak init
 
-	opKeccakAbsorb0 // unpack W_0 (A[0]) onto B[0..63], verify 8 LE bytes == R3[0..7] (saved pubKey_A)
-	opKeccakAbsorb1 // unpack W_1 (A[1]) onto B[0..63], verify 8 LE bytes == R3[8..15]
-	opKeccakAbsorb2 // unpack W_2 (A[2]) onto B[0..63], verify 8 LE bytes == R3[16..23]
-	opKeccakAbsorb3 // unpack W_3 (A[3]) onto B[0..63], verify 8 LE bytes == R3[24..31], zero R3 (W_25..W_29=0, A[4]=6, A[16]=1<<63)
+	opKeccakAbsorb0 // unpack W_0 (A[0]) onto B[0..63], verify 8 LE bytes == col[15..22] (saved pubKey_A[0..7])
+	opKeccakAbsorb1 // unpack W_1 (A[1]) onto B[0..63], verify 8 LE bytes == col[23..30] (saved pubKey_A[8..15])
+	opKeccakAbsorb2 // unpack W_2 (A[2]) onto B[0..63], verify 8 LE bytes == col[31..38] (saved pubKey_A[16..23])
+	opKeccakAbsorb3 // unpack W_3 (A[3]) onto B[0..63], verify 8 LE bytes == col[39..46] (saved pubKey_A[24..31]), clear col[15..46], set A[4]=6, A[16]=1<<63
 
 	opKeccakThetaC1 // Param0 = x (0..4), Param1 = limb q (0..2): C[x][q] = xor3(A[x,0], A[x,1], A[x,2])[q]
 	opKeccakThetaC2 // Param0 = x (0..4), Param1 = limb q (0..2): C[x][q] = xor3(C[x], A[x,3], A[x,4])[q]
@@ -228,7 +229,7 @@ type pokosTemplate struct {
 
 type pokosRowMeta struct {
 	TmplIdx int
-	Stage   uint8 // 1 = Stage1/2 (bool 81..155, zero 156..177), 3 = Stage3 (bool 149..177), 4 = Stage4 (bool 90..155, zero 156..177)
+	Stage uint8 // 1 = Stage1/2 (bool 81..155, zero 156..177), 3 = Stage3 (bool 149..177), 4 = Stage4 (bool 90..155, wordT 156..158, zero 159..177)
 	WinIdx  int16 // 0..50 on dynamic Ed25519 table rows, -1 otherwise
 	AuxIdx  int16 // SHA-512 round 0..79 on opShaComp5, Keccak round 0..23 on opKeccakChiIota, -1 otherwise
 }
@@ -1357,7 +1358,7 @@ func buildPoKoSTrace(seed32 [32]byte, pi PoKoSPublicInputs, randReader io.Reader
 		}
 	}
 
-	// Self-verify witness against native SHA-512 + Ed25519 + SHA3-256 sanity checks before blinding.
+	// Check simulated Stage-4 SHA3-256 digest prefix against pi.TargetAddress[1:20] (and ExpectedPubKeyA if exposed) before blinding.
 	var addrCheck [19]byte
 	a0 := joinWord22_22_20(rows[prog.ActiveRows-1][:], 0)
 	a1 := joinWord22_22_20(rows[prog.ActiveRows-1][:], 1)
@@ -1376,11 +1377,20 @@ func buildPoKoSTrace(seed32 [32]byte, pi PoKoSPublicInputs, randReader io.Reader
 	var rndBuf [pokosBlindingRows * 4]byte
 	defer clear(rndBuf[:])
 	cols := make([][]Elem, pokosNumCols)
+	cleanupCols := true
+	defer func() {
+		if cleanupCols {
+			for i := range cols {
+				clear(cols[i])
+			}
+		}
+	}()
 	shaveScratch := make([]Elem, pokosTraceLen)
 	defer clear(shaveScratch)
 
 	for c := 0; c < pokosNumCols; c++ {
 		col := make([]Elem, pokosTraceLen)
+		cols[c] = col
 		for r := 0; r < prog.ActiveRows; r++ {
 			col[r] = rows[r][c]
 		}
@@ -1397,7 +1407,7 @@ func buildPoKoSTrace(seed32 [32]byte, pi PoKoSPublicInputs, randReader io.Reader
 			}
 		}
 		prog.Shaver.ShaveColumn(col, shaveScratch)
-		cols[c] = col
 	}
+	cleanupCols = false
 	return cols, nil
 }

@@ -245,7 +245,8 @@ func preverifySingleBlockStage2(blk *nom.AccountBlock, incHeight uint64, env sta
 		copy(sel[:], blk.Data[:4])
 		if sel == auth_registry.SelectorRescueWithPoKoS {
 			var param auth_registry.RescueWithPoKoSParam
-			if err := auth_registry.ABI().UnpackMethod(&param, "RescueWithPoKoS", blk.Data); err == nil {
+			if err := auth_registry.ABI().UnpackMethod(&param, "RescueWithPoKoS", blk.Data); err == nil &&
+				!(isPostSunset && param.AlgId == crypto.AlgHybridEdMLDSA44) {
 				roMS := chain.NewMomentumStoreReader(env.view, nil, env.sporkIdx, nil)
 				var expectedNonce uint64
 				if rec, hasRec, rErr := roMS.EffectiveAuthRecordAt(param.TargetAddress, incHeight); rErr == nil && hasRec {
@@ -255,30 +256,32 @@ func preverifySingleBlockStage2(blk *nom.AccountBlock, incHeight uint64, env sta
 				if chainID == 0 && env.params != nil {
 					chainID = env.params.ChainIdentifier()
 				}
-				genesisHash := auth_registry.ResolveGenesisHash(roMS, env.params)
-				popIn := auth_registry.AuthPopInput{
-					ChainIdentifier:       chainID,
-					GenesisMomentumHash:   genesisHash,
-					OpByte:                auth_registry.AuthPopOpRescuePoKoS,
-					TargetAddress:         param.TargetAddress,
-					SenderAddress:         blk.Address,
-					SenderHeight:          blk.Height,
-					ExpectedRotationNonce: expectedNonce,
-					PrevActivePubKeyHash:  types.ZeroHash,
-					AlgId:                 param.AlgId,
-					NewPublicKeyRaw:       param.NewPublicKey,
-				}
-				if auth_registry.VerifyAuthPopSignature(popIn, param.NewKeyPopSignature) == nil {
-					if hasExp, expPK, rErr := auth_registry.ResolveLegacyEd25519Exposure(roMS, nil, param.TargetAddress); rErr == nil {
-						pi := zkverify.PoKoSPublicInputs{
-							GenesisHash:     genesisHash,
-							ChainIdentifier: chainID,
-							TargetAddress:   param.TargetAddress,
-							HasExposedPK:    hasExp,
-							ExpectedPubKeyA: expPK,
-							PopDigest:       auth_registry.AuthPopDigest(popIn),
+				genesisHash, gErr := auth_registry.ResolveGenesisHashChecked(roMS, env.params)
+				if gErr == nil {
+					popIn := auth_registry.AuthPopInput{
+						ChainIdentifier:       chainID,
+						GenesisMomentumHash:   genesisHash,
+						OpByte:                auth_registry.AuthPopOpRescuePoKoS,
+						TargetAddress:         param.TargetAddress,
+						SenderAddress:         blk.Address,
+						SenderHeight:          blk.Height,
+						ExpectedRotationNonce: expectedNonce,
+						PrevActivePubKeyHash:  types.ZeroHash,
+						AlgId:                 param.AlgId,
+						NewPublicKeyRaw:       param.NewPublicKey,
+					}
+					if auth_registry.VerifyAuthPopSignature(popIn, param.NewKeyPopSignature) == nil {
+						if hasExp, expPK, rErr := auth_registry.ResolveLegacyEd25519Exposure(roMS, nil, param.TargetAddress); rErr == nil {
+							pi := zkverify.PoKoSPublicInputs{
+								GenesisHash:     genesisHash,
+								ChainIdentifier: chainID,
+								TargetAddress:   param.TargetAddress,
+								HasExposedPK:    hasExp,
+								ExpectedPubKeyA: expPK,
+								PopDigest:       auth_registry.AuthPopDigest(popIn),
+							}
+							_ = auth_registry.PreverifyAndCachePoKoSProof(pi, blk.ProofWitness)
 						}
-						_ = auth_registry.PreverifyAndCachePoKoSProof(pi, blk.ProofWitness)
 					}
 				}
 			}

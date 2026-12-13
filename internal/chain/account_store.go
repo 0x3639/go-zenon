@@ -415,7 +415,10 @@ func (s *AccountStore) ByHeight(height uint64) (*nom.AccountBlock, error) {
 		return nil, fmt.Errorf("%w: account block height %d: %v", ErrCorruptEncoding, height, err)
 	}
 	if err := nom.RehydrateBlockWitnesses(blk, s.effectiveWitnessReader()); err != nil {
-		return nil, fmt.Errorf("%w: account block height %d witness: %v", ErrCorruptEncoding, height, err)
+		if errors.Is(err, nom.ErrCorruptWitnessSidecar) {
+			return nil, fmt.Errorf("%w: account block height %d witness: %w", ErrCorruptEncoding, height, err)
+		}
+		return nil, fmt.Errorf("account block height %d witness: %w", height, err)
 	}
 	return blk, nil
 }
@@ -472,7 +475,10 @@ func (s *AccountStore) MoreByHeight(height, count uint64) ([]*nom.AccountBlock, 
 		}
 		if wErr := nom.RehydrateBlockWitnesses(blk, s.effectiveWitnessReader()); wErr != nil {
 			_ = it.Close()
-			return nil, fmt.Errorf("%w: account block in range witness: %v", ErrCorruptEncoding, wErr)
+			if errors.Is(wErr, nom.ErrCorruptWitnessSidecar) {
+				return nil, fmt.Errorf("%w: account block in range witness: %w", ErrCorruptEncoding, wErr)
+			}
+			return nil, fmt.Errorf("account block in range witness: %w", wErr)
 		}
 		out = append(out, blk)
 	}
