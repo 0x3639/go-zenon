@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/sha3"
 	"encoding/hex"
+	"errors"
 	"strings"
 	"testing"
 )
@@ -367,6 +368,66 @@ func TestSLIP0010PQDerivationAndIsolation(t *testing.T) {
 	}
 	if _, err := DeriveSLIP0010PQPath(bip39Seed, "m/44'/73404'/1'/1/0'"); err == nil {
 		t.Fatal("expected DeriveSLIP0010PQPath to reject non-hardened segment")
+	}
+}
+
+func TestPQKeyPairZeroizeLifecycle(t *testing.T) {
+	t.Parallel()
+
+	var seed32 [32]byte
+	seed32[0] = 0x5a
+	var seed48 [SLHDSA128sSeedSize]byte
+	seed48[0] = 0x5b
+
+	edKP, err := NewEd25519PQKeyPair(seed32[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlKP, err := NewMLDSA44PQKeyPair(seed32[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fnKP, err := NewFNDSA512PQKeyPair(seed32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slhKP, err := NewSLHDSA128sPQKeyPair(seed48[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	hybKP, err := NewHybridEdMLDSA44KeyPair(seed32[:], seed32[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	msg := sha3.Sum256([]byte("zeroize-lifecycle-check"))
+	for _, kp := range []*PQKeyPair{edKP, mlKP, fnKP, slhKP, hybKP} {
+		if !kp.HasPrivateKey() {
+			t.Fatalf("alg 0x%02x HasPrivateKey() = false before Zeroize", kp.AlgID())
+		}
+		sig, err := kp.SignBound(DomainAccountBlockV2, msg[:])
+		if err != nil || !VerifyPQBound(DomainAccountBlockV2, kp.PublicKeyWire(), msg[:], sig) {
+			t.Fatalf("alg 0x%02x pre-Zeroize SignBound failed: err=%v", kp.AlgID(), err)
+		}
+		kp.Zeroize()
+		if kp.HasPrivateKey() {
+			t.Fatalf("alg 0x%02x HasPrivateKey() = true after Zeroize", kp.AlgID())
+		}
+		if _, err := kp.SignBound(DomainAccountBlockV2, msg[:]); !errors.Is(err, ErrZeroizedPQKeyPair) {
+			t.Fatalf("alg 0x%02x post-Zeroize SignBound err = %v, want ErrZeroizedPQKeyPair", kp.AlgID(), err)
+		}
+		if _, err := kp.SignBoundDeterministic(DomainAccountBlockV2, msg[:]); !errors.Is(err, ErrZeroizedPQKeyPair) {
+			t.Fatalf("alg 0x%02x post-Zeroize SignBoundDeterministic err = %v, want ErrZeroizedPQKeyPair", kp.AlgID(), err)
+		}
+	}
+	if _, err := edKP.SignLegacyEd25519(msg[:]); !errors.Is(err, ErrZeroizedPQKeyPair) {
+		t.Fatalf("post-Zeroize SignLegacyEd25519 err = %v, want ErrZeroizedPQKeyPair", err)
+	}
+	if _, err := hybKP.ExtractPureMLDSA44KeyPair(); !errors.Is(err, ErrZeroizedPQKeyPair) {
+		t.Fatalf("post-Zeroize ExtractPureMLDSA44KeyPair err = %v, want ErrZeroizedPQKeyPair", err)
+	}
+	if _, err := hybKP.SignHybridMLDSAHalfBound(DomainAuthPopV3, msg[:]); !errors.Is(err, ErrZeroizedPQKeyPair) {
+		t.Fatalf("post-Zeroize SignHybridMLDSAHalfBound err = %v, want ErrZeroizedPQKeyPair", err)
 	}
 }
 

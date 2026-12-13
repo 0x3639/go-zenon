@@ -57,6 +57,7 @@ var (
 	ErrInvalidWireSignature = errors.New("crypto: invalid wire signature encoding")
 	ErrInvalidDomainContext = errors.New("crypto: domain context must be 1..255 printable ASCII bytes (0x20..0x7e)")
 	ErrInvalidBoundMsgLen   = errors.New("crypto: bound signing message digest must be 32 bytes")
+	ErrZeroizedPQKeyPair    = errors.New("crypto: PQ keypair private key is zeroized or unavailable")
 )
 
 // IsSupportedUserAuthAlg reports whether algID is a recognized Phase 1A user/validator
@@ -374,6 +375,7 @@ type PQKeyPair struct {
 	mldsaPriv *mldsa.PrivateKey
 	fndsaPriv [FNDSA512PrivKeySize]byte
 	slhPriv   [SLHDSA128sPrivKeySize]byte
+	zeroized  bool
 }
 
 // NewEd25519PQKeyPair constructs an AlgEd25519 (0x00) v2 BoundSigningDigest keypair from a 32-byte seed.
@@ -497,24 +499,52 @@ func (kp *PQKeyPair) PublicKeyWire() []byte {
 }
 
 // Zeroize overwrites mutable secret-key buffers held in package-owned memory
-// (edPriv, fndsaPriv, slhPriv) and releases the stdlib *mldsa.PrivateKey reference
-// (whose internal fields are unexported in Go 1.27 crypto/mldsa).
+// (edPriv, fndsaPriv, slhPriv), releases the stdlib *mldsa.PrivateKey reference
+// (whose internal fields are unexported in Go 1.27 crypto/mldsa), and marks kp
+// unusable for subsequent signing operations.
 func (kp *PQKeyPair) Zeroize() {
 	if kp == nil {
 		return
 	}
 	clear(kp.edPriv)
+	kp.edPriv = nil
 	clear(kp.fndsaPriv[:])
 	clear(kp.slhPriv[:])
 	kp.mldsaPriv = nil
+	kp.zeroized = true
+}
+
+// HasPrivateKey reports whether kp holds usable, non-zeroized private-key material
+// for its declared signature suite.
+func (kp *PQKeyPair) HasPrivateKey() bool {
+	if kp == nil || kp.zeroized {
+		return false
+	}
+	switch kp.algID {
+	case AlgEd25519:
+		return len(kp.edPriv) == ed25519.PrivateKeySize
+	case AlgMLDSA44:
+		return kp.mldsaPriv != nil
+	case AlgFNDSA512:
+		return kp.fndsaPriv != ([FNDSA512PrivKeySize]byte{})
+	case AlgSLHDSA128s:
+		return kp.slhPriv != ([SLHDSA128sPrivKeySize]byte{})
+	case AlgHybridEdMLDSA44:
+		return len(kp.edPriv) == ed25519.PrivateKeySize && kp.mldsaPriv != nil
+	default:
+		return false
+	}
 }
 
 // ExtractPureMLDSA44KeyPair extracts the pure AlgMLDSA44 (0x01) half of an
 // AlgHybridEdMLDSA44 (0x81) keypair (used to sign the 0x01 PoP for
 // AuthRegistry.UpgradeHybridToPureMLDSA44).
 func (kp *PQKeyPair) ExtractPureMLDSA44KeyPair() (*PQKeyPair, error) {
-	if kp == nil || kp.algID != AlgHybridEdMLDSA44 || kp.mldsaPriv == nil || len(kp.pubWire) != WireHybridPubSize {
+	if kp == nil || kp.algID != AlgHybridEdMLDSA44 || len(kp.pubWire) != WireHybridPubSize {
 		return nil, ErrUnsupportedPQAlg
+	}
+	if kp.zeroized || kp.mldsaPriv == nil {
+		return nil, ErrZeroizedPQKeyPair
 	}
 	pubWire := make([]byte, WireMLDSA44PubSize)
 	pubWire[0] = AlgMLDSA44
@@ -531,8 +561,11 @@ func (kp *PQKeyPair) ExtractPureMLDSA44KeyPair() (*PQKeyPair, error) {
 // unused 64-byte Ed25519 slot with canonical zero bytes as required by post-sunset
 // VerifyHybridMLDSAHalfBound (AuthRegistry.UpgradeHybridToPureMLDSA44).
 func (kp *PQKeyPair) SignHybridMLDSAHalfBound(domainCtx string, msg32 []byte) ([]byte, error) {
-	if kp == nil || kp.algID != AlgHybridEdMLDSA44 || kp.mldsaPriv == nil {
+	if kp == nil || kp.algID != AlgHybridEdMLDSA44 {
 		return nil, ErrUnsupportedPQAlg
+	}
+	if kp.zeroized || kp.mldsaPriv == nil {
+		return nil, ErrZeroizedPQKeyPair
 	}
 	digest, err := BoundSigningDigest(domainCtx, kp.pubWire, msg32)
 	if err != nil {
@@ -557,6 +590,9 @@ func (kp *PQKeyPair) SignLegacyEd25519(msg32 []byte) ([Ed25519SigSize]byte, erro
 	if kp == nil || kp.algID != AlgEd25519 {
 		return zero, ErrUnsupportedPQAlg
 	}
+	if !kp.HasPrivateKey() {
+		return zero, ErrZeroizedPQKeyPair
+	}
 	if len(msg32) != 32 {
 		return zero, ErrInvalidBoundMsgLen
 	}
@@ -568,8 +604,11 @@ func (kp *PQKeyPair) SignLegacyEd25519(msg32 []byte) ([Ed25519SigSize]byte, erro
 // from crypto/rand for all PQ suites (ML-DSA-44, FN-DSA-512, SLH-DSA-SHAKE-128s,
 // and the ML-DSA-44 half of 0x81). Prefer SignBound for all production signing.
 func (kp *PQKeyPair) SignBound(domainCtx string, msg32 []byte) ([]byte, error) {
-	if kp == nil {
+	if kp == nil || !IsSupportedUserAuthAlg(kp.algID) {
 		return nil, ErrUnsupportedPQAlg
+	}
+	if !kp.HasPrivateKey() {
+		return nil, ErrZeroizedPQKeyPair
 	}
 	digest, err := BoundSigningDigest(domainCtx, kp.pubWire, msg32)
 	if err != nil {
@@ -609,6 +648,7 @@ func (kp *PQKeyPair) SignBound(domainCtx string, msg32 []byte) ([]byte, error) {
 
 	case AlgSLHDSA128s:
 		var addrnd [SLHDSA128sN]byte
+		defer clear(addrnd[:])
 		if _, err := io.ReadFull(rand.Reader, addrnd[:]); err != nil {
 			return nil, err
 		}
@@ -645,8 +685,11 @@ func (kp *PQKeyPair) SignBound(domainCtx string, msg32 []byte) ([]byte, error) {
 // over BoundSigningDigest(domainCtx, kp.pubWire, msg32). Prefer SignBound in
 // production; deterministic signing is intended for KATs and reproducible tests.
 func (kp *PQKeyPair) SignBoundDeterministic(domainCtx string, msg32 []byte) ([]byte, error) {
-	if kp == nil {
+	if kp == nil || !IsSupportedUserAuthAlg(kp.algID) {
 		return nil, ErrUnsupportedPQAlg
+	}
+	if !kp.HasPrivateKey() {
+		return nil, ErrZeroizedPQKeyPair
 	}
 	digest, err := BoundSigningDigest(domainCtx, kp.pubWire, msg32)
 	if err != nil {

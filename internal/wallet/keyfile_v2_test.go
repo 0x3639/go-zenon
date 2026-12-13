@@ -163,3 +163,94 @@ func TestKeyFileV2BIP39AndStandalonePQSeedRoundTripAndTamperRejection(t *testing
 		t.Fatalf("tampered SeedMode err = %v, want ErrDecryptFailed", err)
 	}
 }
+
+func TestKeyFileValidateHeaderCipherDataLengthsAndZeroizedSigner(t *testing.T) {
+	t.Parallel()
+
+	pqKS, err := wallet.NewRandomPQSeedKeyStore(crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pqKS.Zeroize()
+	kfPQ, err := pqKS.Encrypt("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badLen := range []int{16, 17, 32, 47, 49, 64, 1024} {
+		bad := *kfPQ
+		bad.Crypto.CipherData = make(wallet.HexBytes, badLen)
+		if err := bad.ValidateHeader(); !errors.Is(err, wallet.ErrInvalidCipherData) {
+			t.Fatalf("PQ256 ValidateHeader(len=%d) = %v, want ErrInvalidCipherData", badLen, err)
+		}
+		if _, err := bad.Decrypt("pw"); !errors.Is(err, wallet.ErrInvalidCipherData) {
+			t.Fatalf("PQ256 Decrypt(len=%d) = %v, want ErrInvalidCipherData", badLen, err)
+		}
+	}
+
+	bipKS, err := wallet.NewKeyStoreFromEntropy(bytes.Repeat([]byte{0x11}, 16))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer bipKS.Zeroize()
+	kfV1, err := bipKS.Encrypt("pw")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, badLen := range []int{16, 31, 33, 34, 49, 80} {
+		bad := *kfV1
+		bad.Crypto.CipherData = make(wallet.HexBytes, badLen)
+		if err := bad.ValidateHeader(); !errors.Is(err, wallet.ErrInvalidCipherData) {
+			t.Fatalf("BIP39 v1 ValidateHeader(len=%d) = %v, want ErrInvalidCipherData", badLen, err)
+		}
+	}
+
+	// Signer lifecycle: Zeroize must invalidate Valid() and prevent post-zeroize signing,
+	// while preserving public-key accessors (PublicKeyWire / PublicKeyV1).
+	signer, err := pqKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !signer.Valid() {
+		t.Fatal("expected signer.Valid() == true before Zeroize")
+	}
+	wantPubWire := signer.PublicKeyWire()
+	if len(wantPubWire) != crypto.WireMLDSA44PubSize {
+		t.Fatalf("unexpected pre-Zeroize PublicKeyWire len=%d", len(wantPubWire))
+	}
+	signer.Zeroize()
+	if signer.Valid() {
+		t.Fatal("expected signer.Valid() == false after Zeroize")
+	}
+	if gotPubWire := signer.PublicKeyWire(); !bytes.Equal(gotPubWire, wantPubWire) {
+		t.Fatalf("post-Zeroize PublicKeyWire changed or returned nil (len=%d, want %d)", len(gotPubWire), len(wantPubWire))
+	}
+	if _, err := signer.SignBound(crypto.DomainAccountBlockV2, make([]byte, 32)); !errors.Is(err, wallet.ErrInvalidPQSigner) {
+		t.Fatalf("post-Zeroize signer.SignBound err = %v, want ErrInvalidPQSigner", err)
+	}
+
+	edRawKP, err := crypto.NewEd25519PQKeyPair(bytes.Repeat([]byte{0x22}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	edSigner, err := wallet.NewPQKeyPair(edRawKP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPubV1 := edSigner.PublicKeyV1()
+	if len(wantPubV1) != crypto.Ed25519PubKeySize {
+		t.Fatalf("unexpected pre-Zeroize PublicKeyV1 len=%d", len(wantPubV1))
+	}
+	edSigner.Zeroize()
+	if edSigner.Valid() {
+		t.Fatal("expected edSigner.Valid() == false after Zeroize")
+	}
+	if gotPubV1 := edSigner.PublicKeyV1(); !bytes.Equal(gotPubV1, wantPubV1) {
+		t.Fatalf("post-Zeroize PublicKeyV1 changed or returned nil (len=%d)", len(gotPubV1))
+	}
+	if _, err := edSigner.SignV1(make([]byte, 32)); !errors.Is(err, wallet.ErrInvalidPQSigner) {
+		t.Fatalf("post-Zeroize edSigner.SignV1 err = %v, want ErrInvalidPQSigner", err)
+	}
+	if _, err := wallet.NewPQKeyPair(edRawKP); !errors.Is(err, wallet.ErrInvalidPQSigner) {
+		t.Fatalf("NewPQKeyPair on zeroized key err = %v, want ErrInvalidPQSigner", err)
+	}
+}

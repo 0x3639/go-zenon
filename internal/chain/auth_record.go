@@ -341,16 +341,20 @@ func ReadEffectiveAuthRecordFromReader(r storage.KVReader, addr types.Address, i
 	}
 	key := NomAuthRecordLogicalKey(addr)
 	if view, ok := r.(*storage.FrontierView); ok && view != nil {
-		var rec AuthRecord
+		var (
+			rec      AuthRecord
+			nonEmpty bool
+		)
 		found, err := view.ViewValue(key[:], func(raw []byte) error {
 			if len(raw) == 0 {
 				return nil
 			}
+			nonEmpty = true
 			var decErr error
 			rec, decErr = DecodeAuthRecord(raw)
 			return decErr
 		})
-		if err != nil || !found {
+		if err != nil || !found || !nonEmpty {
 			return AuthRecord{}, false, err
 		}
 		return rec.EffectiveAt(inclusionHeight), true, nil
@@ -364,6 +368,10 @@ func ReadEffectiveAuthRecordFromReader(r storage.KVReader, addr types.Address, i
 			return AuthRecord{}, false, nil
 		}
 		return AuthRecord{}, false, err
+	}
+	if len(raw) == 0 {
+		closeErr := closer.Close()
+		return AuthRecord{}, false, closeErr
 	}
 	rec, decErr := DecodeAuthRecord(raw)
 	closeErr := closer.Close()

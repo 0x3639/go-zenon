@@ -66,7 +66,7 @@ func DeriveSLHDSA128sKeygenSeed(leafKey [32]byte) [SLHDSA128sSeedSize]byte {
 	return out
 }
 
-// SLHDSA128sKeyPairFromSeed implements FIPS 205 Algorithm 21 (slh_keygen_internal)
+// SLHDSA128sKeyPairFromSeed implements FIPS 205 Algorithm 18 (slh_keygen_internal)
 // for SLH-DSA-SHAKE-128s from a 48-byte seed (SK.seed[16] || SK.prf[16] || PK.seed[16]).
 func SLHDSA128sKeyPairFromSeed(seed []byte) ([SLHDSA128sPubKeySize]byte, [SLHDSA128sPrivKeySize]byte, error) {
 	var pub [SLHDSA128sPubKeySize]byte

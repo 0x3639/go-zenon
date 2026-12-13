@@ -3,6 +3,7 @@ package libp2p
 import (
 	"bytes"
 	"encoding/binary"
+	"io"
 	"math/rand"
 	"net"
 	"testing"
@@ -349,9 +350,12 @@ type originCapStream struct {
 }
 
 func (s *originCapStream) Conn() network.Conn                           { return s.conn }
+func (s *originCapStream) Read([]byte) (int, error)                     { return 0, io.EOF }
 func (s *originCapStream) Write(p []byte) (int, error)                  { return s.out.Write(p) }
 func (s *originCapStream) SetDeadline(time.Time) error                  { return nil }
+func (s *originCapStream) SetReadDeadline(time.Time) error              { return nil }
 func (s *originCapStream) SetWriteDeadline(time.Time) error             { return nil }
+func (s *originCapStream) CloseWrite() error                            { return nil }
 func (s *originCapStream) Close() error                                 { s.closed = true; return nil }
 func (s *originCapStream) Reset() error                                 { s.reset = true; return nil }
 func (s *originCapStream) ResetWithError(network.StreamErrorCode) error { s.reset = true; return nil }

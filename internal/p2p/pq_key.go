@@ -166,6 +166,8 @@ func SavePQPrivateKey(path string, key *PQPrivateKey) error {
 	}
 	cleanup = false
 
+	// Best-effort parent directory fsync after atomic rename (some OS/filesystems
+	// do not support fsync on directory descriptors).
 	if d, err := os.Open(dir); err == nil {
 		_ = d.Sync()
 		_ = d.Close()

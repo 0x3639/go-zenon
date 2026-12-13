@@ -52,6 +52,7 @@ const (
 	maxAuthFrameBytes       = 8192
 	maxClassicalBlobBytes   = 256
 	exporterLen             = 32
+	alpnProtocol            = "znn-tls-pq-1"
 	challengeDomainPrefix   = "zenon-tls-pq-challenge:v1"
 	maxCachedPQPeers        = 4096
 )
@@ -59,6 +60,7 @@ const (
 var (
 	ErrClassicalIdentityForbidden = errors.New("tlspq: classical hybrid peer identity forbidden after LegacyCryptoSunsetSpork")
 	ErrNonPQKeyExchange           = errors.New("tlspq: TLS 1.3 handshake did not negotiate X25519MLKEM768")
+	ErrInvalidALPN                = errors.New("tlspq: TLS 1.3 handshake did not negotiate znn-tls-pq-1 ALPN")
 	ErrTLSResumptionForbidden     = errors.New("tlspq: TLS session resumption is forbidden")
 	ErrInvalidAuthFrame           = errors.New("tlspq: invalid PQ exporter authentication frame")
 	ErrInvalidMLDSAProof          = errors.New("tlspq: ML-DSA-44 exporter proof verification failed")
@@ -192,6 +194,7 @@ func (t *Transport) recordAuthenticatedPQPeer(remotePeer peer.ID, mldsaPubRaw []
 	if _, exists := t.pqPeers[remotePeer]; !exists {
 		if len(t.pqPeers) >= maxCachedPQPeers && len(t.pqPeerOrder) > 0 {
 			evict := t.pqPeerOrder[0]
+			t.pqPeerOrder[0] = ""
 			t.pqPeerOrder = t.pqPeerOrder[1:]
 			delete(t.pqPeers, evict)
 		}
@@ -230,7 +233,7 @@ func (t *Transport) baseTLSConfig() *tls.Config {
 		MinVersion:             tls.VersionTLS13,
 		MaxVersion:             tls.VersionTLS13,
 		CurvePreferences:       []tls.CurveID{tls.X25519MLKEM768},
-		NextProtos:             []string{"znn-tls-pq-1"},
+		NextProtos:             []string{alpnProtocol},
 	}
 }
 
@@ -281,6 +284,11 @@ func (t *Transport) handshake(
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("%w: negotiated curve 0x%04x", ErrNonPQKeyExchange, uint16(cs.CurveID))
 	}
+	if cs.NegotiatedProtocol != alpnProtocol {
+		stopCancel()
+		_ = tlsConn.Close()
+		return nil, fmt.Errorf("%w: negotiated %q", ErrInvalidALPN, cs.NegotiatedProtocol)
+	}
 
 	exporter, err := cs.ExportKeyingMaterial(crypto.DomainTLSExporterV1, nil, exporterLen)
 	if err != nil || len(exporter) != exporterLen {
@@ -288,6 +296,7 @@ func (t *Transport) handshake(
 		_ = tlsConn.Close()
 		return nil, fmt.Errorf("tlspq: exporting RFC 8446 keying material: %w", err)
 	}
+	defer clear(exporter)
 
 	ourRole := roleInitiator
 	theirRole := roleResponder

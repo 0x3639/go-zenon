@@ -249,12 +249,9 @@ func (ks *KeyStore) DeriveForIndexPath(index uint32) (*KeyPair, error) {
 		ks.mu.RUnlock()
 		return nil, ErrBIP39Required
 	}
-	entCopy := make([]byte, len(ks.Entropy))
-	copy(entCopy, ks.Entropy)
 	seedCopy := make([]byte, len(ks.Seed))
 	copy(seedCopy, ks.Seed)
 	ks.mu.RUnlock()
-	defer clear(entCopy)
 	defer clear(seedCopy)
 
 	derived, err := crypto.DeriveZenonKey(seedCopy, index)

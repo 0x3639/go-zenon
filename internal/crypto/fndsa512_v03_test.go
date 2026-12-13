@@ -939,7 +939,9 @@ func TestFNDSA512StrictMalformedAndTamperRejection(t *testing.T) {
 			{0x01},
 			{0x06, 0x00},
 			{0x06, 0x02, 0x2A},
-			{0x06, 0x02, 0x2A, 0x80}, // invalid DER OID: trailing byte has continuation bit 0x80 set
+			{0x06, 0x02, 0x2A, 0x80},       // invalid DER OID: trailing byte has continuation bit 0x80 set
+			{0x06, 0x02, 0x80, 0x01},       // invalid DER OID (X.690 §8.19.2): non-minimal leading 0x80 subidentifier
+			{0x06, 0x03, 0x2A, 0x80, 0x01}, // invalid DER OID (X.690 §8.19.2): non-minimal second subidentifier
 		}
 		for _, badID := range badHashIDs {
 			if vk.VerifyWithHashID(ctx, badID, msg, sig[:]) {

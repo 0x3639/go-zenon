@@ -44,11 +44,20 @@ func fndsaValidateHashID(hashID []byte) (isRaw bool, ok bool) {
 	if len(hashID) == 1 && hashID[0] == 0x00 {
 		return true, true
 	}
-	if len(hashID) >= 3 && hashID[0] == 0x06 && hashID[1] > 0 && hashID[1] < 0x80 &&
-		int(hashID[1]) == len(hashID)-2 && (hashID[len(hashID)-1]&0x80) == 0 {
-		return false, true
+	if len(hashID) < 3 || hashID[0] != 0x06 || hashID[1] == 0 || hashID[1] >= 0x80 ||
+		int(hashID[1]) != len(hashID)-2 || (hashID[len(hashID)-1]&0x80) != 0 {
+		return false, false
 	}
-	return false, false
+	// X.690 §8.19.2: each base-128 OID subidentifier must be minimally encoded
+	// (its leading octet cannot be 0x80).
+	subStart := true
+	for _, b := range hashID[2:] {
+		if subStart && b == 0x80 {
+			return false, false
+		}
+		subStart = (b & 0x80) == 0
+	}
+	return false, true
 }
 
 // fndsaHashToPoint hashes a 40-byte nonce, 64-byte hashed verifying key, domain context,
