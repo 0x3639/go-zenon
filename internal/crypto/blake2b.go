@@ -120,9 +120,10 @@ func Blake2b512(parts ...[]byte) [64]byte {
 	return out
 }
 
-// Blake2b512WithSalt computes an unkeyed 64-byte RFC 7693 Blake2b-512 digest
-// parameterized with a 16-byte salt (bytes 32..48 of the RFC 7693 parameter block,
-// used by HashX/Equi-X program key derivation; 0 heap allocs).
+// Blake2b512WithSalt computes an unkeyed 64-byte BLAKE2b-512 digest parameterized
+// with a 16-byte salt at bytes 32..48 of the general BLAKE2b parameter block
+// (used by HashX v1 / Equi-X program key derivation; RFC 7693 §2.5 omits optional
+// salt/personalization fields; 0 heap allocs).
 func Blake2b512WithSalt(salt [16]byte, data []byte) [64]byte {
 	var d Blake2bDigest
 	d.outLen = 64

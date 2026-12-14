@@ -859,9 +859,10 @@ func (c *HashXContext) ExecU64(input uint64) uint64 {
 // Pure-Go Equi-X 4-Stage Wagner Tree Solver & Miner (matches tevador/equix 1:1)
 // -----------------------------------------------------------------------------
 
-// EquiXSolverHeap holds the reusable bucket tables for EquiXSolve (~2.2 MiB in Go
-// without unsafe unions; allocate once via NewEquiXSolverHeap and reuse across nonces
-// for zero per-attempt allocations).
+// EquiXSolverHeap holds the reusable bucket tables for EquiXSolve (~2.47 MiB /
+// 2,585,216 B in Go without unsafe unions; allocate once via NewEquiXSolverHeap
+// and reuse across nonces for 0 heap allocations on zero-solution attempts and
+// 1 small return-slice allocation when a nonce produces solutions).
 type EquiXSolverHeap struct {
 	stage1Counts  [equixNumCoarseBuckets]uint16
 	stage1Indices [equixNumCoarseBuckets][equixCoarseBucketItems]uint16
@@ -1102,7 +1103,9 @@ func EquiXSolve(challenge []byte, heap *EquiXSolverHeap) [][EquiXSolutionSize]by
 			heap.scratchBuckets[fineBuck][finePos] = uint16(itemIdx)
 			if cplBucket == bIdx {
 				if makePairs3(itemIdx) {
-					return out[:solsFound]
+					res := make([][EquiXSolutionSize]byte, solsFound)
+					copy(res, out[:solsFound])
+					return res
 				}
 			}
 		}
@@ -1110,7 +1113,9 @@ func EquiXSolve(challenge []byte, heap *EquiXSolverHeap) [][EquiXSolutionSize]by
 			bSize := uint32(heap.stage3Counts[bIdx])
 			for itemIdx := uint32(0); itemIdx < bSize; itemIdx++ {
 				if makePairs3(itemIdx) {
-					return out[:solsFound]
+					res := make([][EquiXSolutionSize]byte, solsFound)
+					copy(res, out[:solsFound])
+					return res
 				}
 			}
 		}
@@ -1118,7 +1123,9 @@ func EquiXSolve(challenge []byte, heap *EquiXSolverHeap) [][EquiXSolutionSize]by
 	if solsFound == 0 {
 		return nil
 	}
-	return out[:solsFound]
+	res := make([][EquiXSolutionSize]byte, solsFound)
+	copy(res, out[:solsFound])
+	return res
 }
 
 // MineEquiXPoW searches sequentially over 8-byte EquiXSalt nonces for a canonical

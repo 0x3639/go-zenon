@@ -806,6 +806,10 @@ type SidecarEntry struct {
 // ErrInvalidSidecarKey is returned when a SidecarEntry carries an empty RelKey.
 var ErrInvalidSidecarKey = errors.New("storage: empty witness sidecar key")
 
+// ErrSidecarsWithoutHeights is returned when BatchCommitter.Commit is called
+// with staged [0x11] witness sidecar entries but zero staged frontier heights.
+var ErrSidecarsWithoutHeights = errors.New("storage: cannot commit witness sidecars without staged heights")
+
 // Add commits height == currentHeight + 1 with forward patch p, computing and
 // storing the exact inverse rollback patch [0x77], optional forward patch [0x66],
 // updating HotStateCache deterministically, and publishing a new FrontierView.

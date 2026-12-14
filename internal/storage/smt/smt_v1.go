@@ -769,6 +769,9 @@ func (s *nodeCacheShard) unlink(e *nodeCacheEntry) {
 }
 
 // TreeOptions configures a persistent smt-v1 Tree.
+// By default, smt-v1 retains historical delta journals and superseded [0x10] nodes
+// back to its initial Spork #9 activation height (archival mode for historical
+// ProveAtRoot / GetAtRoot / RootAtHeight queries) unless Tree.PruneBelow is invoked.
 type TreeOptions struct {
 	// NodeCacheBytes caps RAM used by the decoded-node LRU cache (default 64 MiB).
 	NodeCacheBytes int64
@@ -786,7 +789,7 @@ type stagedRecord struct {
 // StagedPatch holds the pure side-effect-free result of staging a Momentum state
 // transition (or initial Spork #9 frontier build) against a specific baseRoot.
 // Neither the KVEngine nor the in-memory Tree is mutated until CommitStaged or
-// WriteStagedToBatch is invoked, allowing speculative MomentumVM verification
+// CommitStagedWithBatch is invoked, allowing speculative MomentumVM verification
 // and PillarWorker candidate construction without rollback side effects.
 type StagedPatch struct {
 	fromInit bool
@@ -828,15 +831,22 @@ func (s *StagedPatch) RetiredCount() int {
 	return len(s.retired)
 }
 
+// FromInit reports whether this StagedPatch was produced by an initial frontier build
+// (StageFromLogicalReader / StageFromLogicalReaderAndPatch) rather than an incremental patch.
+func (s *StagedPatch) FromInit() bool {
+	if s == nil {
+		return false
+	}
+	return s.fromInit
+}
+
 // Tree manages the persistent domain-separated depth-256 SHA3-256 Sparse Merkle Tree
 // (smt-v1) stored under Pebble namespace [0x10] || nodeHash[32].
 //
 // Concurrency model (OWNERSHIP.tsv):
-//   - CommitStaged, BuildFromLogicalReader, RollbackTo, PruneBelow, Reset, and Close
-//     serialize all mutations on commitMu -> mu (lock rank L6 leaf).
-//   - External atomic batch callers (WriteStagedToBatch / WriteRollbackToBatch /
-//     WriteResetToBatch) serialize under chainInsertMu (L1) and re-validate frontier
-//     invariants inside applyMem() under mu.Lock().
+//   - CommitStaged, CommitStagedWithBatch, BuildFromLogicalReader, RollbackTo,
+//     CommitRollbackWithBatch, PruneBelow, Reset, CommitResetWithBatch, and Close
+//     serialize all disk and in-memory mutations on commitMu -> mu (lock rank L6 leaf).
 //   - Get, Prove, GetAtRoot, ProveAtRoot, Root, Height, and RootAtHeight are
 //     concurrent-safe for RPC and verifier callers.
 type Tree struct {
@@ -851,6 +861,7 @@ type Tree struct {
 	baseHeight  uint64
 	height      uint64
 	root        types.Hash
+	mutationSeq uint64
 }
 
 // OpenTree opens or restores a persistent smt-v1 Tree over engine.
@@ -1988,14 +1999,38 @@ func (t *Tree) readDiskNodeHeader(nodeHash types.Hash) (existed bool, lastTouche
 	return true, lt, lr, plCopy, nil
 }
 
-// WriteStagedToBatch writes all [0x10] node records, retired-node headers, per-height
-// delta journal, and height/root metadata for staged at height onto an external KVBatch,
-// returning a commitFn closure that the caller MUST invoke immediately after dst.Commit
-// succeeds to advance Tree's in-memory frontier and warm the decoded-node cache.
-func (t *Tree) WriteStagedToBatch(dst storage.KVBatch, height uint64, staged *StagedPatch) (commitFn func() error, err error) {
-	return t.writeStagedToBatchInternal(dst, height, staged, false)
+// CommitStagedWithBatch stages all [0x10] node records, retired-node headers,
+// per-height delta journal, and height/root metadata for staged at height onto dst
+// and invokes commitBatch(dst) while holding commitMu and mu.Lock(), serializing
+// external atomic batch commits and memory publication with PruneBelow, RollbackTo,
+// and Reset (T1-01, R2-07).
+func (t *Tree) CommitStagedWithBatch(dst storage.KVBatch, height uint64, staged *StagedPatch, commitBatch func(storage.KVBatch) error) error {
+	if dst == nil {
+		return errors.New("smt: nil KVBatch")
+	}
+	if staged == nil {
+		return ErrNilStagedPatch
+	}
+	if commitBatch == nil {
+		return errors.New("smt: nil commitBatch callback")
+	}
+	t.commitMu.Lock()
+	defer t.commitMu.Unlock()
+
+	applyLocked, err := t.writeStagedToBatchInternal(dst, height, staged, false)
+	if err != nil {
+		return err
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := commitBatch(dst); err != nil {
+		return err
+	}
+	return applyLocked()
 }
 
+// writeStagedToBatchInternal requires caller to hold commitMu; the returned
+// applyLocked closure requires caller to hold exclusive t.mu.Lock().
 func (t *Tree) writeStagedToBatchInternal(dst storage.KVBatch, height uint64, staged *StagedPatch, nodesPrewritten bool) (func() error, error) {
 	if dst == nil {
 		return nil, errors.New("smt: nil KVBatch")
@@ -2013,6 +2048,7 @@ func (t *Tree) writeStagedToBatchInternal(dst storage.KVBatch, height uint64, st
 		return nil, ErrTreeClosed
 	}
 	expectedPrevH := t.height
+	expectedSeq := t.mutationSeq
 	if staged.fromInit {
 		if t.initialized {
 			t.mu.RUnlock()
@@ -2121,10 +2157,11 @@ func (t *Tree) writeStagedToBatchInternal(dst storage.KVBatch, height uint64, st
 	}
 
 	return func() error {
-		t.mu.Lock()
-		defer t.mu.Unlock()
 		if t.closed {
 			return ErrTreeClosed
+		}
+		if t.mutationSeq != expectedSeq {
+			return ErrStaleBaseRoot
 		}
 		if staged.fromInit {
 			if t.initialized {
@@ -2142,6 +2179,7 @@ func (t *Tree) writeStagedToBatchInternal(dst storage.KVBatch, height uint64, st
 		}
 		t.height = height
 		t.root = staged.nextRoot
+		t.mutationSeq++
 		for i := range staged.records {
 			t.cache.put(staged.records[i].node)
 		}
@@ -2234,14 +2272,16 @@ func (t *Tree) CommitStaged(height uint64, staged *StagedPatch) error {
 	batch := t.engine.NewBatch()
 	defer func() { _ = batch.Close() }()
 
-	applyMem, err := t.writeStagedToBatchInternal(batch, height, staged, nodesPrewritten)
+	applyLocked, err := t.writeStagedToBatchInternal(batch, height, staged, nodesPrewritten)
 	if err != nil {
 		return err
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if err := batch.Commit(t.opts.SyncWrites); err != nil {
 		return err
 	}
-	return applyMem()
+	return applyLocked()
 }
 
 // BuildFromLogicalReader initializes and commits smt-v1 at height from a logical
@@ -2361,20 +2401,15 @@ func (t *Tree) CommitResetWithBatch(dst storage.KVBatch, commitBatch func(storag
 	t.baseHeight = 0
 	t.height = 0
 	t.root = EmptyHash
+	t.mutationSeq++
 	t.cache.clear()
 	return nil
 }
 
-// WriteRollbackToBatch stages an smt-v1 rewind to targetHeight onto an external
-// KVBatch (prefer CommitRollbackWithBatch when concurrent readers are active so
-// mu.Lock() spans dst.Commit + applyMem; L-3, R2-07):
-//   - If targetHeight >= BaseHeight(): undoes per-height delta journals in reverse
-//     height order (t.height .. targetHeight+1), deleting orphan fork-created nodes
-//     and restoring retired-node headers, then restores RootAtHeight(targetHeight).
-//   - If targetHeight < BaseHeight() AND BaseHeight() has NEVER been pruned below
-//     the initial Spork #9 activation height (or caller is rewinding across Spork #9
-//     activation before finality): wipes the [0x10] namespace back to Initialized() == false!
-func (t *Tree) WriteRollbackToBatch(dst storage.KVBatch, targetHeight uint64) (targetRoot types.Hash, applyMem func() error, err error) {
+// writeRollbackToBatch stages an smt-v1 rewind to targetHeight onto dst for internal
+// stale-closure tests; external callers MUST use CommitRollbackWithBatch so commitMu
+// and mu.Lock() span both dst.Commit and in-memory state publication (T1-01, R2-07).
+func (t *Tree) writeRollbackToBatch(dst storage.KVBatch, targetHeight uint64) (targetRoot types.Hash, applyMem func() error, err error) {
 	if dst == nil {
 		return EmptyHash, nil, errors.New("smt: nil KVBatch")
 	}
@@ -2402,6 +2437,7 @@ func (t *Tree) writeRollbackToBatchLocked(dst storage.KVBatch, targetHeight uint
 	baseH := t.baseHeight
 	curH := t.height
 	curR := t.root
+	curSeq := t.mutationSeq
 
 	if closed {
 		return EmptyHash, nil, ErrTreeClosed
@@ -2411,7 +2447,7 @@ func (t *Tree) writeRollbackToBatchLocked(dst storage.KVBatch, targetHeight uint
 			if t.closed {
 				return ErrTreeClosed
 			}
-			if t.initialized {
+			if t.initialized || t.mutationSeq != curSeq {
 				return ErrStaleBaseRoot
 			}
 			return nil
@@ -2425,7 +2461,7 @@ func (t *Tree) writeRollbackToBatchLocked(dst storage.KVBatch, targetHeight uint
 			if t.closed {
 				return ErrTreeClosed
 			}
-			if !t.initialized || t.height != curH || t.root != curR {
+			if !t.initialized || t.height != curH || t.root != curR || t.mutationSeq != curSeq {
 				return ErrStaleBaseRoot
 			}
 			return nil
@@ -2446,7 +2482,7 @@ func (t *Tree) writeRollbackToBatchLocked(dst storage.KVBatch, targetHeight uint
 			return EmptyHash, nil, err
 		}
 		return EmptyHash, func() error {
-			return t.applyRollbackPreSporkLocked(baseH, curH, curR)
+			return t.applyRollbackPreSporkLocked(baseH, curH, curR, curSeq)
 		}, nil
 	}
 
@@ -2551,30 +2587,31 @@ func (t *Tree) writeRollbackToBatchLocked(dst storage.KVBatch, targetHeight uint
 	}
 
 	return targetRoot, func() error {
-		return t.applyRollbackTargetLocked(baseH, curH, curR, targetHeight, targetRoot, evicted)
+		return t.applyRollbackTargetLocked(baseH, curH, curR, curSeq, targetHeight, targetRoot, evicted)
 	}, nil
 }
 
-func (t *Tree) applyRollbackPreSporkLocked(expectedBaseH, expectedCurH uint64, expectedCurR types.Hash) error {
+func (t *Tree) applyRollbackPreSporkLocked(expectedBaseH, expectedCurH uint64, expectedCurR types.Hash, expectedSeq uint64) error {
 	if t.closed {
 		return ErrTreeClosed
 	}
-	if !t.initialized || t.baseHeight != expectedBaseH || t.height != expectedCurH || t.root != expectedCurR {
+	if !t.initialized || t.baseHeight != expectedBaseH || t.height != expectedCurH || t.root != expectedCurR || t.mutationSeq != expectedSeq {
 		return ErrStaleBaseRoot
 	}
 	t.initialized = false
 	t.baseHeight = 0
 	t.height = 0
 	t.root = EmptyHash
+	t.mutationSeq++
 	t.cache.clear()
 	return nil
 }
 
-func (t *Tree) applyRollbackTargetLocked(expectedBaseH, expectedCurH uint64, expectedCurR types.Hash, targetHeight uint64, targetRoot types.Hash, evicted []types.Hash) error {
+func (t *Tree) applyRollbackTargetLocked(expectedBaseH, expectedCurH uint64, expectedCurR types.Hash, expectedSeq, targetHeight uint64, targetRoot types.Hash, evicted []types.Hash) error {
 	if t.closed {
 		return ErrTreeClosed
 	}
-	if !t.initialized || t.baseHeight != expectedBaseH || t.height != expectedCurH || t.root != expectedCurR {
+	if !t.initialized || t.baseHeight != expectedBaseH || t.height != expectedCurH || t.root != expectedCurR || t.mutationSeq != expectedSeq {
 		return ErrStaleBaseRoot
 	}
 	for _, h := range evicted {
@@ -2582,6 +2619,7 @@ func (t *Tree) applyRollbackTargetLocked(expectedBaseH, expectedCurH uint64, exp
 	}
 	t.height = targetHeight
 	t.root = targetRoot
+	t.mutationSeq++
 	return nil
 }
 
@@ -2613,10 +2651,12 @@ func (t *Tree) RollbackTo(targetHeight uint64) (types.Hash, error) {
 	return targetRoot, nil
 }
 
-// PruneBelow reclaims all superseded content-addressed [0x10] node records,
-// height-root index entries, and delta journals strictly below finalizedHeight,
-// advancing BaseHeight() to finalizedHeight so steady-state smt-v1 disk usage stays
-// strictly O(live_keys) with zero mark-and-sweep GC and full A-B-A safety (M-1).
+// PruneBelow is an explicit opt-in pruning operation that reclaims all superseded
+// content-addressed [0x10] node records, height-root index entries, and delta journals
+// strictly below finalizedHeight, advancing BaseHeight() to finalizedHeight so pruned
+// nodes' disk usage stays strictly O(live_keys) with zero mark-and-sweep GC and full
+// A-B-A safety (M-1). Callers that serve historical ProveAtRoot RPCs leave PruneBelow
+// uncalled to retain full archival roots back to Spork #9 activation.
 func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 	t.commitMu.Lock()
 	defer t.commitMu.Unlock()
@@ -2626,6 +2666,8 @@ func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 	initDone := t.initialized
 	baseH := t.baseHeight
 	curH := t.height
+	curR := t.root
+	curSeq := t.mutationSeq
 	t.mu.RUnlock()
 
 	if closed {
@@ -2649,7 +2691,7 @@ func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 	}
 
 	var evicted []types.Hash
-	for h := baseH + 1; h <= finalizedHeight; h++ {
+	for h := baseH + 1; ; h++ {
 		j, jErr := t.readHeightJournal(h)
 		if jErr != nil {
 			if errors.Is(jErr, storage.ErrNotFound) {
@@ -2682,6 +2724,9 @@ func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 		if err := batch.Delete(jk[:]); err != nil {
 			return 0, err
 		}
+		if h == finalizedHeight {
+			break
+		}
 	}
 
 	var baseVal [8]byte
@@ -2690,12 +2735,16 @@ func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 		return 0, err
 	}
 
-	// R2-07: hold mu.Lock() across the destructive batch commit + cache eviction so
-	// concurrent RLock Get/Prove/Stage walks finish before pruned nodes disappear from disk.
+	// R2-07 / T1-01: hold mu.Lock() across the destructive batch commit + cache eviction
+	// and re-validate the exact initial frontier snapshot before committing so concurrent
+	// RLock readers and Commit*WithBatch callers never observe mid-walk node deletion.
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {
 		return 0, ErrTreeClosed
+	}
+	if !t.initialized || t.baseHeight != baseH || t.height != curH || t.root != curR || t.mutationSeq != curSeq {
+		return 0, ErrStaleBaseRoot
 	}
 	if err := batch.Commit(t.opts.SyncWrites); err != nil {
 		return 0, err
@@ -2704,12 +2753,14 @@ func (t *Tree) PruneBelow(finalizedHeight uint64) (prunedNodes int, err error) {
 		t.cache.evict(h)
 	}
 	t.baseHeight = finalizedHeight
+	t.mutationSeq++
 	return prunedNodes, nil
 }
 
-// WriteResetToBatch stages a complete wipe of the [0x10] smt-v1 namespace onto an
-// external KVBatch (for atomic shared-Pebble ResetAll alongside VersionedStore; L-3).
-func (t *Tree) WriteResetToBatch(dst storage.KVBatch) (applyMem func() error, err error) {
+// writeResetToBatch stages a wipe of [0x10] onto dst for internal stale-closure tests;
+// external callers MUST use CommitResetWithBatch so commitMu and mu.Lock() span both
+// dst.Commit and in-memory state publication (T1-01, R2-07).
+func (t *Tree) writeResetToBatch(dst storage.KVBatch) (applyMem func() error, err error) {
 	if dst == nil {
 		return nil, errors.New("smt: nil KVBatch")
 	}
@@ -2719,6 +2770,7 @@ func (t *Tree) WriteResetToBatch(dst storage.KVBatch) (applyMem func() error, er
 	baseH := t.baseHeight
 	curH := t.height
 	curR := t.root
+	curSeq := t.mutationSeq
 	t.mu.RUnlock()
 	if closed {
 		return nil, ErrTreeClosed
@@ -2732,13 +2784,14 @@ func (t *Tree) WriteResetToBatch(dst storage.KVBatch) (applyMem func() error, er
 		if t.closed {
 			return ErrTreeClosed
 		}
-		if t.initialized != initDone || t.baseHeight != baseH || t.height != curH || t.root != curR {
+		if t.initialized != initDone || t.baseHeight != baseH || t.height != curH || t.root != curR || t.mutationSeq != curSeq {
 			return ErrStaleBaseRoot
 		}
 		t.initialized = false
 		t.baseHeight = 0
 		t.height = 0
 		t.root = EmptyHash
+		t.mutationSeq++
 		t.cache.clear()
 		return nil
 	}, nil
@@ -2768,6 +2821,7 @@ func (t *Tree) Reset() error {
 	t.baseHeight = 0
 	t.height = 0
 	t.root = EmptyHash
+	t.mutationSeq++
 	t.cache.clear()
 	return nil
 }

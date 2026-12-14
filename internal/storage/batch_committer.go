@@ -63,6 +63,14 @@ func (bc *BatchCommitter) Len() int {
 	return len(bc.heights)
 }
 
+// SidecarCount returns the number of [0x11] witness sidecar entries currently staged in the batch.
+func (bc *BatchCommitter) SidecarCount() int {
+	if bc == nil || bc.done {
+		return 0
+	}
+	return len(bc.sidecars)
+}
+
 // CurrentHeight returns the latest staged height (or startHeight if empty).
 func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
@@ -304,6 +312,9 @@ func (bc *BatchCommitter) Commit() error {
 	defer bc.Abort()
 
 	if len(bc.heights) == 0 {
+		if len(bc.sidecars) > 0 {
+			return ErrSidecarsWithoutHeights
+		}
 		return nil
 	}
 

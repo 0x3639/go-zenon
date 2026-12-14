@@ -15,6 +15,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/pow"
 	"github.com/zenon-network/go-zenon/internal/storage"
+	"github.com/zenon-network/go-zenon/internal/storage/smt"
 	"github.com/zenon-network/go-zenon/internal/types"
 )
 
@@ -1418,5 +1419,320 @@ func TestReadEffectiveAuthRecordFromReaderEmptyValueParity(t *testing.T) {
 	defer view.Release()
 	if _, found, err := ReadEffectiveAuthRecordFromReader(view, addr, 10); err != nil || found {
 		t.Fatalf("FrontierView empty AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+}
+
+func TestStateTreeReconcileAndCommitVerifyCanonicalV3StateRoot(t *testing.T) {
+	t.Parallel()
+
+	vsEng := storage.NewMemEngine()
+	defer func() { _ = vsEng.Close() }()
+	vs, err := storage.NewVersionedStore(vsEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer func() { _ = vs.Close() }()
+
+	ccEng := storage.NewMemEngine()
+	defer func() { _ = ccEng.Close() }()
+	cc, err := cache.NewChainCache(ccEng)
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	defer func() { _ = cc.Close() }()
+
+	pCfg := common.AlphanetParams().Config()
+	pCfg.Phase1ASporksEnabled = true
+	phase1AParams, err := common.NewProtocolParams(pCfg)
+	if err != nil {
+		t.Fatalf("NewProtocolParams: %v", err)
+	}
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		ChainCache: cc,
+		Params:     phase1AParams,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer func() { _ = mp.Close() }()
+
+	// Height 1: activate StateRootSpork with EnforcementHeight = 2.
+	p1, err := makeSporkPatch(
+		SporkRecord{ID: types.DynamicPlasmaSpork, Name: "dp", Activated: true, EnforcementHeight: 2},
+		SporkRecord{ID: types.StateRootSpork, Name: "stateroot", Activated: true, EnforcementHeight: 2},
+	)
+	if err != nil {
+		t.Fatalf("makeSporkPatch: %v", err)
+	}
+	m1 := makeMomentum(1, 1_700_000_000, types.ZeroHash, p1.PatchHash())
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(1): %v", err)
+	}
+
+	// Compute real H=2 smt-v1 root for comparison.
+	v1 := vs.AcquireView()
+	emptyP2 := storage.NewPatch()
+	validInitStaged, realRoot2, err := mp.StateTree().StageFromLogicalReaderAndPatch(v1, emptyP2)
+	v1.Release()
+	if err != nil || realRoot2 == types.ZeroHash {
+		t.Fatalf("StageFromLogicalReaderAndPatch(2): root=%s err=%v", realRoot2, err)
+	}
+
+	// Also build an incremental (FromInit()==false) StagedPatch whose BaseRoot()==EmptyHash
+	// from a scratch empty-root initialized tree, and verify commitSingleStateTreeLocked does NOT
+	// accept it as an initial build on an uninitialized tree (instead restaging cleanly via FromInit()!).
+	scratchEng := storage.NewMemEngine()
+	defer func() { _ = scratchEng.Close() }()
+	scratchTree, err := smt.OpenTree(scratchEng, smt.TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree(scratch): %v", err)
+	}
+	emptySrc := storage.NewMemEngine()
+	defer func() { _ = emptySrc.Close() }()
+	if _, err := scratchTree.BuildFromLogicalReader(emptySrc, 2); err != nil {
+		t.Fatalf("scratchTree.BuildFromLogicalReader: %v", err)
+	}
+	nonInitEmptyBaseStaged, _, err := scratchTree.StageNomPatch(storage.NewPatch())
+	if err != nil || nonInitEmptyBaseStaged.FromInit() || nonInitEmptyBaseStaged.BaseRoot() != smt.EmptyHash {
+		t.Fatalf("unexpected nonInitEmptyBaseStaged: fromInit=%v base=%s err=%v",
+			nonInitEmptyBaseStaged.FromInit(), nonInitEmptyBaseStaged.BaseRoot(), err)
+	}
+
+	// 1. T1-02: Reject a v3 momentum at H=2 with a mismatched (including ZeroHash!) StateRoot
+	// even when StagedSMT is nil (restaging fallback) or when a non-init StagedPatch with
+	// EmptyHash BaseRoot is passed against an uninitialized tree!
+	for _, tc := range []struct {
+		badRoot types.Hash
+		staged  *smt.StagedPatch
+	}{
+		{types.ZeroHash, nil},
+		{types.Hash{0xde, 0xad}, nil},
+		{types.ZeroHash, nonInitEmptyBaseStaged},
+	} {
+		badM2 := &nom.Momentum{
+			Version:         3,
+			ChainIdentifier: 1,
+			PreviousHash:    m1.Hash,
+			Height:          2,
+			TimestampUnix:   1_700_000_020,
+			ChangesHash:     emptyP2.PatchHash(),
+			NextFusionPrice: 1,
+			NextWorkPrice:   1,
+			StateRoot:       tc.badRoot,
+		}
+		badM2.Hash = badM2.ComputeHash()
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed:  &nom.DetailedMomentum{Momentum: badM2},
+			Changes:   emptyP2,
+			StagedSMT: tc.staged,
+		}); err == nil {
+			t.Fatalf("AddMomentumTransaction(badRoot=%s, staged=%v) succeeded, want StateRoot mismatch rejection", tc.badRoot, tc.staged != nil)
+		}
+		if mp.StateTree().Initialized() || vs.Height() != 1 {
+			t.Fatalf("failed v3 commit left dirty frontier: treeInit=%v vsH=%d", mp.StateTree().Initialized(), vs.Height())
+		}
+	}
+
+	// Commit valid v3 H=2 momentum.
+	m2 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_020,
+		ChangesHash:     emptyP2.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       realRoot2,
+	}
+	m2.Hash = m2.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed:  &nom.DetailedMomentum{Momentum: m2},
+		Changes:   emptyP2,
+		StagedSMT: validInitStaged,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(valid m2): %v", err)
+	}
+
+	// 2. T1-03: reconcileStateTreeToView MUST verify fm.StateRoot even on initial build
+	// (!tree.Initialized()) AND on pruned ErrBelowBaseHeight rebuilds!
+	uninitEng := storage.NewMemEngine()
+	defer func() { _ = uninitEng.Close() }()
+	uninitTree, err := smt.OpenTree(uninitEng, smt.TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree(uninit): %v", err)
+	}
+
+	// Build a standalone VersionedStore containing a corrupt v3 frontier header (ZeroHash StateRoot)
+	// with non-empty committed state so !tree.Initialized() and ErrBelowBaseHeight paths are exercised directly.
+	badEng := storage.NewMemEngine()
+	defer func() { _ = badEng.Close() }()
+	badVS, err := storage.NewVersionedStore(badEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore(bad): %v", err)
+	}
+	defer func() { _ = badVS.Close() }()
+
+	full1 := p1.Clone()
+	m1Bytes, _ := m1.SerializeProto()
+	full1.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(m1.Identifier()))
+	full1.Put(append([]byte{PrefixHeightByHash}, m1.Hash[:]...), []byte{0, 0, 0, 0, 0, 0, 0, 1})
+	full1.Put([]byte{PrefixEntryByHeight, 0, 0, 0, 0, 0, 0, 0, 1}, m1Bytes)
+	if err := badVS.Add(1, m1.Hash, full1); err != nil {
+		t.Fatalf("badVS.Add(1): %v", err)
+	}
+
+	corruptM2 := *m2
+	corruptM2.StateRoot = types.ZeroHash
+	corruptM2.Hash = corruptM2.ComputeHash()
+	corruptM2Bytes, _ := corruptM2.SerializeProto()
+	full2 := storage.NewPatch()
+	full2.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(corruptM2.Identifier()))
+	full2.Put(append([]byte{PrefixHeightByHash}, corruptM2.Hash[:]...), []byte{0, 0, 0, 0, 0, 0, 0, 2})
+	full2.Put([]byte{PrefixEntryByHeight, 0, 0, 0, 0, 0, 0, 0, 2}, corruptM2Bytes)
+	if err := badVS.Add(2, corruptM2.Hash, full2); err != nil {
+		t.Fatalf("badVS.Add(2): %v", err)
+	}
+
+	badView2 := badVS.AcquireView()
+	defer badView2.Release()
+
+	// Path A: !tree.Initialized() initial build against corrupt v3 StateRoot MUST fail closed!
+	if err := reconcileStateTreeToView(uninitTree, mp.sporkIdx, badView2); err == nil {
+		t.Fatal("reconcileStateTreeToView(!tree.Initialized()) accepted mismatched ZeroHash v3 StateRoot")
+	}
+
+	// Path B: Pruned tree at H=3 with BaseHeight=3 rolling back to H=2 (ErrBelowBaseHeight rebuild)
+	// against corrupt v3 StateRoot MUST also fail closed!
+	prunedEng := storage.NewMemEngine()
+	defer func() { _ = prunedEng.Close() }()
+	prunedTree, err := smt.OpenTree(prunedEng, smt.TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree(pruned): %v", err)
+	}
+	v2Valid := vs.AcquireView()
+	if _, err := prunedTree.BuildFromLogicalReader(v2Valid, 2); err != nil {
+		v2Valid.Release()
+		t.Fatalf("prunedTree.BuildFromLogicalReader(2): %v", err)
+	}
+	v2Valid.Release()
+	p3 := storage.NewPatch()
+	sporkPref := AccountStorePrefix(types.SporkContract)
+	p3.Put(append(sporkPref[:], 0x03), []byte("touch-3"))
+	if _, err := prunedTree.ApplyNomPatch(3, p3); err != nil {
+		t.Fatalf("prunedTree.ApplyNomPatch(3): %v", err)
+	}
+	if _, err := prunedTree.PruneBelow(3); err != nil {
+		t.Fatalf("prunedTree.PruneBelow(3): %v", err)
+	}
+	if err := reconcileStateTreeToView(prunedTree, mp.sporkIdx, badView2); err == nil {
+		t.Fatal("reconcileStateTreeToView(ErrBelowBaseHeight rebuild) accepted mismatched ZeroHash v3 StateRoot")
+	}
+
+	// 3. T1-03 (unpruned rebuilt base rollback): commit valid v3 H=3, simulate an unpruned
+	// rebuild at H=3 (BaseHeight=3), then Pop() back to active H=2 -> MUST rebuild cleanly at H=2!
+	emptyP3 := storage.NewPatch()
+	staged3, realRoot3, err := mp.StateTree().StageNomPatch(emptyP3)
+	if err != nil {
+		t.Fatalf("StageNomPatch(3): %v", err)
+	}
+	m3 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m2.Hash,
+		Height:          3,
+		TimestampUnix:   1_700_000_030,
+		ChangesHash:     emptyP3.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       realRoot3,
+	}
+	m3.Hash = m3.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed:  &nom.DetailedMomentum{Momentum: m3},
+		Changes:   emptyP3,
+		StagedSMT: staged3,
+	}); err != nil {
+		t.Fatalf("AddMomentumTransaction(valid m3): %v", err)
+	}
+	if err := mp.StateTree().Reset(); err != nil {
+		t.Fatalf("mp.StateTree().Reset(): %v", err)
+	}
+	v3 := vs.AcquireView()
+	if _, err := mp.StateTree().BuildFromLogicalReader(v3, 3); err != nil {
+		v3.Release()
+		t.Fatalf("mp.StateTree().BuildFromLogicalReader(3): %v", err)
+	}
+	v3.Release()
+	if mp.StateTree().BaseHeight() != 3 {
+		t.Fatalf("rebuilt BaseHeight = %d, want 3", mp.StateTree().BaseHeight())
+	}
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("mp.Pop() below unpruned rebuilt BaseHeight=3 to active H=2 failed: %v", err)
+	}
+	if !mp.StateTree().Initialized() || mp.StateTree().Height() != 2 || mp.StateTree().Root() != realRoot2 {
+		t.Fatalf("post-Pop StateTree = (init=%v, h=%d, root=%s), want (true, 2, %s)",
+			mp.StateTree().Initialized(), mp.StateTree().Height(), mp.StateTree().Root(), realRoot2)
+	}
+
+	// 4. T1-03 (missing frontier identifier / missing momentum header): reconcileStateTreeToView
+	// MUST reject views with missing [0x00] frontier identifier or missing [0x02] momentum header!
+	for _, omitEntry := range []bool{false, true} {
+		incEng := storage.NewMemEngine()
+		incVS, err := storage.NewVersionedStore(incEng, storage.DefaultVersionedOptions())
+		if err != nil {
+			_ = incEng.Close()
+			t.Fatalf("NewVersionedStore(incomplete): %v", err)
+		}
+		if err := incVS.Add(1, m1.Hash, full1); err != nil {
+			_ = incVS.Close()
+			_ = incEng.Close()
+			t.Fatalf("incVS.Add(1): %v", err)
+		}
+		incP2 := storage.NewPatch()
+		if omitEntry {
+			// Update [0x00] to H=2, but omit [0x02]||2 momentum header!
+			incP2.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(m2.Identifier()))
+		}
+		// When !omitEntry, [0x00] remains stale at H=1 while view is at H=2!
+		if err := incVS.Add(2, m2.Hash, incP2); err != nil {
+			_ = incVS.Close()
+			_ = incEng.Close()
+			t.Fatalf("incVS.Add(2): %v", err)
+		}
+		incView := incVS.AcquireView()
+		chkEng := storage.NewMemEngine()
+		chkTree, _ := smt.OpenTree(chkEng, smt.TreeOptions{})
+		recErr := reconcileStateTreeToView(chkTree, mp.sporkIdx, incView)
+		incView.Release()
+		_ = chkEng.Close()
+		_ = incVS.Close()
+		_ = incEng.Close()
+		if recErr == nil {
+			t.Fatalf("reconcileStateTreeToView(omitEntry=%v) succeeded on missing/stale frontier header", omitEntry)
+		}
+	}
+
+	// 5. T1-04: CommitCoalescedBatch with empty items and staged sidecars MUST reject with ErrSidecarsWithoutHeights!
+	bcSidecar, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("vs.NewBatchCommitter: %v", err)
+	}
+	if err := bcSidecar.StageSidecars([]storage.SidecarEntry{{
+		RelKey: bytes.Repeat([]byte{0x77}, 32),
+		Value:  []byte("orphan-sidecar"),
+	}}); err != nil {
+		t.Fatalf("bcSidecar.StageSidecars: %v", err)
+	}
+	if _, err := mp.CommitCoalescedBatch(bcSidecar, nil); !errors.Is(err, storage.ErrSidecarsWithoutHeights) {
+		t.Fatalf("CommitCoalescedBatch(sidecar-only, empty items) = %v, want ErrSidecarsWithoutHeights", err)
+	}
+	if !bcSidecar.IsClosed() {
+		t.Fatal("bcSidecar remained open after rejected CommitCoalescedBatch")
 	}
 }

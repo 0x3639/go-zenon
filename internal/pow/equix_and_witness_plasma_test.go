@@ -526,3 +526,44 @@ func FuzzEquiXVerifyZeroPanics(f *testing.F) {
 		_ = EquiXVerify(challenge, sol)
 	})
 }
+
+func TestEquiXSolveAllocsMatchDocComment(t *testing.T) {
+	heap := NewEquiXSolverHeap()
+
+	// Find one deterministic zero-solution challenge and one solution-producing challenge.
+	var zeroChal, hitChal [32]byte
+	foundZero, foundHit := false, false
+	for nonce := uint64(0); nonce < 256 && (!foundZero || !foundHit); nonce++ {
+		var chal [32]byte
+		binary.LittleEndian.PutUint64(chal[:8], nonce)
+		sols := EquiXSolve(chal[:], heap)
+		if len(sols) == 0 && !foundZero {
+			var ctx HashXContext
+			if ctx.Make(chal[:]) {
+				zeroChal = chal
+				foundZero = true
+			}
+		} else if len(sols) > 0 && !foundHit {
+			hitChal = chal
+			foundHit = true
+		}
+	}
+	if !foundZero || !foundHit {
+		t.Fatalf("failed to find zero/hit challenges: zero=%v hit=%v", foundZero, foundHit)
+	}
+
+	if allocs := testing.AllocsPerRun(5, func() {
+		if sols := EquiXSolve(zeroChal[:], heap); len(sols) != 0 {
+			t.Fatalf("unexpected solution count %d", len(sols))
+		}
+	}); allocs != 0 {
+		t.Fatalf("EquiXSolve zero-solution allocs = %v, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(5, func() {
+		if sols := EquiXSolve(hitChal[:], heap); len(sols) == 0 {
+			t.Fatal("expected >= 1 solution")
+		}
+	}); allocs != 1 {
+		t.Fatalf("EquiXSolve solution-producing allocs = %v, want 1", allocs)
+	}
+}
