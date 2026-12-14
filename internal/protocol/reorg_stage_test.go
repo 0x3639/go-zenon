@@ -394,3 +394,44 @@ func TestReorgStageSequentialOverflowAndFileCap(t *testing.T) {
 	}
 	_ = capped.reset()
 }
+
+func TestTier3_ReorgStageDrainViaTakeChunkAndReuseAfterSequentialSpill(t *testing.T) {
+	t.Parallel()
+
+	s := newReorgStage(t.TempDir())
+	defer func() { _ = s.reset() }()
+
+	for wave := 0; wave < 2; wave++ {
+		total := maxInMemStageMeta + 64
+		blocks := stageTestBlocks(t, total, uint64(2+wave*100_000), 1024)
+		for i := range blocks {
+			blocks[i].deliverer = cacheTestNodeID(byte(10 + wave*20 + (i % 5)))
+			if err := s.add(blocks[i]); err != nil {
+				t.Fatalf("wave %d add %d: %v", wave, i, err)
+			}
+		}
+		if s.seqCount != 64 {
+			t.Fatalf("wave %d seqCount = %d, want 64", wave, s.seqCount)
+		}
+		var drained []readyBlock
+		for {
+			c, err := s.takeChunk(256)
+			if err != nil {
+				t.Fatalf("wave %d takeChunk: %v", wave, err)
+			}
+			if len(c) == 0 {
+				break
+			}
+			drained = append(drained, c...)
+		}
+		if len(drained) != total || s.len() != 0 || s.seqStart != 0 || s.seqReadOff != 0 || s.fileEnd != 0 {
+			t.Fatalf("wave %d post-drain state = (drained=%d, len=%d, seqStart=%d, seqReadOff=%d, fileEnd=%d)",
+				wave, len(drained), s.len(), s.seqStart, s.seqReadOff, s.fileEnd)
+		}
+		for i, rb := range drained {
+			if rb.hash != blocks[i].hash || rb.height != blocks[i].height || rb.deliverer != blocks[i].deliverer {
+				t.Fatalf("wave %d block %d mismatch", wave, i)
+			}
+		}
+	}
+}

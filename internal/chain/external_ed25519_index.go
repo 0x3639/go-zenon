@@ -105,7 +105,25 @@ func (idx *ExternalEd25519RevealIndex) Clone() *ExternalEd25519RevealIndex {
 	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
+	return idx.cloneLocked()
+}
 
+// CloneForFrontier atomically verifies that idx's tracked frontier matches
+// expectedFrontier (Height, non-zero Hash) under idx.mu and returns an
+// independent deep copy when matched, eliminating cross-fork TOCTOU races.
+func (idx *ExternalEd25519RevealIndex) CloneForFrontier(expectedFrontier types.HashHeight) (*ExternalEd25519RevealIndex, bool) {
+	if idx == nil || expectedFrontier.Height == 0 || expectedFrontier.Hash == types.ZeroHash {
+		return nil, false
+	}
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.height != expectedFrontier.Height || idx.tipHash == types.ZeroHash || idx.tipHash != expectedFrontier.Hash {
+		return nil, false
+	}
+	return idx.cloneLocked(), true
+}
+
+func (idx *ExternalEd25519RevealIndex) cloneLocked() *ExternalEd25519RevealIndex {
 	addrCopy := make(map[types.Address]ExternalEd25519Reveal, len(idx.byAddr))
 	pkCopy := make(map[[crypto.Ed25519PubKeySize]byte]types.Address, len(idx.byPubKey))
 	for addr, rev := range idx.byAddr {
@@ -306,6 +324,85 @@ func (idx *ExternalEd25519RevealIndex) EntriesBatchAtOrBefore(
 	out, tot := sliceWindow(sorted)
 	idx.mu.Unlock()
 	return out, tot
+}
+
+// EntriesBatchAtOrBeforeForFrontier atomically verifies that idx's tracked
+// frontier matches expectedFrontier (Height, non-zero Hash) under idx.mu
+// (including across any write-lock upgrade on an anchor cache miss) before
+// slicing sorted reveals with FirstHeight <= maxHeight.
+func (idx *ExternalEd25519RevealIndex) EntriesBatchAtOrBeforeForFrontier(
+	expectedFrontier types.HashHeight,
+	maxHeight uint64,
+	startOffset uint64,
+	maxBatch int,
+) (batch []ExternalEd25519Reveal, total uint64, matched bool) {
+	if idx == nil || expectedFrontier.Height == 0 || expectedFrontier.Hash == types.ZeroHash {
+		return nil, 0, false
+	}
+	if maxHeight == 0 {
+		idx.mu.RLock()
+		ok := idx.height == expectedFrontier.Height && idx.tipHash == expectedFrontier.Hash
+		idx.mu.RUnlock()
+		return nil, 0, ok
+	}
+	if maxBatch <= 0 {
+		maxBatch = 256
+	}
+	sliceWindow := func(sorted []ExternalEd25519Reveal) ([]ExternalEd25519Reveal, uint64) {
+		tot := uint64(len(sorted))
+		if startOffset >= tot {
+			return nil, tot
+		}
+		end := startOffset + uint64(maxBatch)
+		if end > tot {
+			end = tot
+		}
+		out := make([]ExternalEd25519Reveal, end-startOffset)
+		copy(out, sorted[startOffset:end])
+		return out, tot
+	}
+
+	idx.mu.RLock()
+	if idx.height != expectedFrontier.Height || idx.tipHash != expectedFrontier.Hash {
+		idx.mu.RUnlock()
+		return nil, 0, false
+	}
+	if idx.cachedAnchorHeight == maxHeight {
+		out, tot := sliceWindow(idx.cachedAnchorEntries)
+		idx.mu.RUnlock()
+		return out, tot, true
+	}
+	idx.mu.RUnlock()
+
+	idx.mu.Lock()
+	if idx.height != expectedFrontier.Height || idx.tipHash != expectedFrontier.Hash {
+		idx.mu.Unlock()
+		return nil, 0, false
+	}
+	if idx.cachedAnchorHeight == maxHeight {
+		out, tot := sliceWindow(idx.cachedAnchorEntries)
+		idx.mu.Unlock()
+		return out, tot, true
+	}
+	var sorted []ExternalEd25519Reveal
+	if len(idx.byAddr) > 0 {
+		sorted = make([]ExternalEd25519Reveal, 0, len(idx.byAddr))
+		for _, rev := range idx.byAddr {
+			if rev.FirstHeight <= maxHeight {
+				sorted = append(sorted, rev)
+			}
+		}
+		slices.SortFunc(sorted, func(a, b ExternalEd25519Reveal) int {
+			return a.Address.Cmp(b.Address)
+		})
+	}
+	if idx.height >= maxHeight {
+		idx.cachedAnchorHeight = maxHeight
+		idx.cachedAnchorEntries = sorted
+	}
+	out, tot := sliceWindow(sorted)
+	idx.mu.Unlock()
+	return out, tot, true
 }
 
 // ClearAnchorCache releases any cached sorted anchor snapshot for anchorHeight
@@ -741,8 +838,11 @@ func (idx *ExternalEd25519RevealIndex) ApplyMomentumView(
 	for _, ms := range ptlcMilestones {
 		idx.appendMilestoneLocked(ms)
 	}
+	prevHeight := idx.height
 	idx.height = height
-	idx.tipHash = hash
+	if height > prevHeight || hash != types.ZeroHash {
+		idx.tipHash = hash
+	}
 	return nil
 }
 

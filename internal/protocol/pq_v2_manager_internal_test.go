@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -18,6 +19,8 @@ import (
 	"github.com/zenon-network/go-zenon/internal/storage"
 	"github.com/zenon-network/go-zenon/internal/types"
 	"github.com/zenon-network/go-zenon/internal/vm/supervisor"
+	"github.com/zenon-network/go-zenon/internal/vm/verifier"
+	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
 )
 
 type stubPeer struct {
@@ -544,3 +547,456 @@ func TestCoalescedStageSidecarsRoundTripsThroughRealPipelineStore(t *testing.T) 
 		}
 	}
 }
+
+func TestTier3_GossipPreverifyWithView_StatelessV2Penalty_AndForgedNewBlockDropped(t *testing.T) {
+	t.Parallel()
+
+	eng := storage.NewMemEngine()
+	t.Cleanup(func() { _ = eng.Close() })
+	opts := storage.DefaultVersionedOptions()
+	opts.KnownNewKey = storage.IsNomKnownNewKey
+	vs, err := storage.NewVersionedStore(eng, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = vs.Close() })
+
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := params.Config()
+	sporkIdx := chain.NewSporkIndex(params)
+	ap := chain.NewAccountPool(vs)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+		SporkIndex:  sporkIdx,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = mp.Close() })
+
+	// Generate real ML-DSA-44 user accounts and cache [0x09] public keys in M1 genesis so key-omitted
+	// (PublicKey == nil) v2 transactions resolve lock-free from FrontierView during preverifyGossipTxBatch!
+	const batchCount = 8
+	kps := make([]*crypto.PQKeyPair, batchCount)
+	addrs := make([]types.Address, batchCount)
+	p1 := storage.NewPatch()
+	for _, sp := range []struct {
+		id   types.Hash
+		name string
+	}{
+		{types.Hash(cfg.StateRootSporkID), "sr"},
+		{types.Hash(cfg.PQAccountsSporkID), "pq"},
+	} {
+		raw, sErr := chain.SporkRecord{ID: sp.id, Name: sp.name, Description: sp.name, Activated: true, EnforcementHeight: 0}.EncodeABI()
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		k := chain.NomSporkKey(sp.id)
+		p1.Put(k[:], raw)
+	}
+	for i := 0; i < batchCount; i++ {
+		var seed [32]byte
+		seed[0] = byte(0x61 + i)
+		kp, kErr := crypto.NewMLDSA44PQKeyPair(seed[:])
+		if kErr != nil {
+			t.Fatal(kErr)
+		}
+		kps[i] = kp
+		addr, aErr := types.DerivePQAddressFromWire(kp.PublicKeyWire())
+		if aErr != nil {
+			t.Fatal(aErr)
+		}
+		addrs[i] = addr
+		ck := chain.NomCachedPubKeyLogicalKey(addr)
+		p1.Put(ck[:], kp.PublicKeyWire())
+	}
+	m1 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: params.ChainIdentifier(),
+		Height:          1,
+		TimestampUnix:   1_700_000_000,
+		ChangesHash:     p1.PatchHash(),
+	}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{Params: params})
+	mvm := supervisor.NewMomentumVM(sup)
+	pm, err := NewProtocolManager(ManagerConfig{
+		MomentumPool:           mp,
+		NomStore:               vs,
+		AccountPool:            ap,
+		Supervisor:             sup,
+		MomentumVM:             mvm,
+		Params:                 params,
+		TxBroadcastFlushWindow: -1,
+		SealVerifier:           nopSealVerifier{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. T3-03(b): Key-omitted (PublicKey == nil) v2 gossip batch resolves [0x09] from pinned FrontierView!
+	if runtime.GOMAXPROCS(0) < 2 {
+		prevProcs := runtime.GOMAXPROCS(2)
+		t.Cleanup(func() { runtime.GOMAXPROCS(prevProcs) })
+	}
+	keyOmittedBatch := make([]*nom.AccountBlock, batchCount)
+	for i := 0; i < batchCount; i++ {
+		blk := &nom.AccountBlock{
+			Version:              2,
+			ChainIdentifier:      params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			Height:               1,
+			MomentumAcknowledged: m1.Identifier(),
+			Address:              addrs[i],
+			ToAddress:            types.PlasmaContract,
+			TokenStandard:        types.ZnnTokenStandard,
+		}
+		blk.Hash = blk.ComputeHash()
+		sig, sErr := kps[i].SignBound(crypto.DomainAccountBlockV2, blk.Hash[:])
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		blk.Signature = sig
+		keyOmittedBatch[i] = blk
+	}
+	verdicts := pm.preverifyGossipTxBatch(context.Background(), keyOmittedBatch)
+	if len(verdicts) != batchCount {
+		t.Fatalf("preverifyGossipTxBatch verdicts len = %d, want %d (must not pass vacuously)", len(verdicts), batchCount)
+	}
+	for i, blk := range keyOmittedBatch {
+		pv := verdicts[blk]
+		if pv == nil || (pv.ValidMask&verifier.PreverifyAuthSig) == 0 || !pv.SigOK {
+			t.Fatalf("key-omitted block %d preverify verdict = %+v, want PreverifyAuthSig && SigOK", i, pv)
+		}
+	}
+
+	// 2. T3-03(c): Post-Spork10 valid-caps v2 block with forged inline ML-DSA-44 signature charges
+	//    InvalidWitnessPenalty on BOTH direct handleTxMsg AND deferred admitDeferredTxBatch,
+	//    while key-omitted (PublicKey == nil) rotation-race signature mismatch charges 0!
+	var pid p2p.NodeID
+	pid[0] = 0x84
+	rb := NewRequestBudget(BudgetConfig{
+		LookupRatePerSec: 8192,
+		LookupBurst:      2048,
+		LookupMaxDebt:    2048,
+		MaxPaceWait:      -1,
+		Clock:            frozenClock{t: time.Unix(1_700_000_000, 0)},
+	})
+	pp := newProtocolPeerWithBudget(&stubPeer{id: pid, addr: "198.51.100.84:35995"}, noopRW{}, rb)
+
+	var freshSeed [32]byte
+	freshSeed[0] = 0xfe
+	freshKP, err := crypto.NewMLDSA44PQKeyPair(freshSeed[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshAddr, _ := types.DerivePQAddressFromWire(freshKP.PublicKeyWire())
+	forgedInline := &nom.AccountBlock{
+		Version:              2,
+		ChainIdentifier:      params.ChainIdentifier(),
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: m1.Identifier(),
+		Address:              freshAddr,
+		ToAddress:            types.PlasmaContract,
+		TokenStandard:        types.ZnnTokenStandard,
+		PublicKey:            freshKP.PublicKeyWire(),
+		Signature:            append([]byte{crypto.AlgMLDSA44}, bytes.Repeat([]byte{0xa5}, crypto.MLDSA44SigSize)...),
+	}
+	forgedInline.Hash = forgedInline.ComputeHash()
+
+	payloadForged, err := EncodeTxMsg([]*nom.AccountBlock{forgedInline})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeDirect := rb.Snapshot().LookupTokens
+	if err := pm.handleMessage(context.Background(), pp, p2p.Msg{
+		Code:    TxMsg,
+		Size:    uint32(len(payloadForged)),
+		Payload: payloadForged,
+	}); err != nil {
+		t.Fatalf("handleMessage(forgedInline): %v", err)
+	}
+	if got := beforeDirect - rb.Snapshot().LookupTokens; got != int64(InvalidWitnessPenalty) {
+		t.Fatalf("direct forged inline v2 sig charged %d lookups, want %d", got, InvalidWitnessPenalty)
+	}
+
+	beforeDeferred := rb.Snapshot().LookupTokens
+	forgedInline2 := forgedInline.Copy()
+	forgedInline2.Signature[10] ^= 0xff
+	if disc := pm.admitDeferredTxBatch(context.Background(), pp, deferredTxBatch{blocks: []*nom.AccountBlock{forgedInline2}}); disc != nil {
+		t.Fatalf("admitDeferredTxBatch(forgedInline2): %v", disc)
+	}
+	if got := beforeDeferred - rb.Snapshot().LookupTokens; got != int64(InvalidWitnessPenalty) {
+		t.Fatalf("deferred forged inline v2 sig charged %d lookups, want %d", got, InvalidWitnessPenalty)
+	}
+
+	// Batched (8-block) forged inline Version == 2 block MUST charge the exact same 512 penalty per block!
+	batchedForgedV2 := make([]*nom.AccountBlock, batchCount)
+	for i := 0; i < batchCount; i++ {
+		b := forgedInline.Copy()
+		b.Height = uint64(10 + i)
+		b.PreviousHash = m1.Hash
+		b.Hash = b.ComputeHash()
+		b.Signature[2] = byte(0x10 + i)
+		batchedForgedV2[i] = b
+	}
+	// Note: Height > 1 without committed parent fails VerifyAccountBlock Step 6 (ErrABPreviousMissing) before signature;
+	// use distinct fresh PQ addresses at Height=1 so all 8 blocks reach Step 4 signature() identically!
+	for i := 0; i < batchCount; i++ {
+		var sSeed [32]byte
+		sSeed[0] = byte(0xa0 + i)
+		sKP, sErr := crypto.NewMLDSA44PQKeyPair(sSeed[:])
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		sAddr, _ := types.DerivePQAddressFromWire(sKP.PublicKeyWire())
+		b := &nom.AccountBlock{
+			Version:              2,
+			ChainIdentifier:      params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			Height:               1,
+			MomentumAcknowledged: m1.Identifier(),
+			Address:              sAddr,
+			ToAddress:            types.PlasmaContract,
+			TokenStandard:        types.ZnnTokenStandard,
+			PublicKey:            sKP.PublicKeyWire(),
+			Signature:            append([]byte{crypto.AlgMLDSA44}, bytes.Repeat([]byte{byte(0x21 + i)}, crypto.MLDSA44SigSize)...),
+		}
+		b.Hash = b.ComputeHash()
+		batchedForgedV2[i] = b
+	}
+	rbBatchedV2 := NewRequestBudget(BudgetConfig{
+		LookupRatePerSec: 65536,
+		LookupBurst:      16384,
+		LookupMaxDebt:    16384,
+		MaxPaceWait:      -1,
+		Clock:            frozenClock{t: time.Unix(1_700_000_000, 0)},
+	})
+	var pidBatch p2p.NodeID
+	pidBatch[0] = 0x85
+	ppBatch := newProtocolPeerWithBudget(&stubPeer{id: pidBatch, addr: "198.51.100.85:35995"}, noopRW{}, rbBatchedV2)
+	payloadBatchForgedV2, err := EncodeTxMsg(batchedForgedV2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeBatchedV2 := rbBatchedV2.Snapshot().LookupTokens
+	if err := pm.handleMessage(context.Background(), ppBatch, p2p.Msg{
+		Code:    TxMsg,
+		Size:    uint32(len(payloadBatchForgedV2)),
+		Payload: payloadBatchForgedV2,
+	}); err != nil {
+		t.Fatalf("handleMessage(batchedForgedV2): %v", err)
+	}
+	if got := beforeBatchedV2 - rbBatchedV2.Snapshot().LookupTokens; got != int64(batchCount*InvalidWitnessPenalty) {
+		t.Fatalf("batched forged inline v2 sigs charged %d lookups, want %d", got, batchCount*InvalidWitnessPenalty)
+	}
+
+	// Unsupported Version == 3 blocks with invalid inline signatures MUST incur ZERO penalty
+	// across direct 1-block, batched 8-block, AND deferred admission (ErrABVersionInvalid takes precedence)!
+	unsupportedV3Batch := make([]*nom.AccountBlock, batchCount)
+	for i := 0; i < batchCount; i++ {
+		b := batchedForgedV2[i].Copy()
+		b.Version = 3
+		b.Hash = b.ComputeHash()
+		unsupportedV3Batch[i] = b
+	}
+	if pvV3 := pm.preverifyGossipTxBatch(context.Background(), unsupportedV3Batch); pvV3 != nil {
+		t.Fatalf("preverifyGossipTxBatch dispatched unsupported Version=3 blocks: %v", pvV3)
+	}
+	beforeV3 := rbBatchedV2.Snapshot().LookupTokens
+	payloadV3Single, _ := EncodeTxMsg(unsupportedV3Batch[:1])
+	if err := pm.handleMessage(context.Background(), ppBatch, p2p.Msg{Code: TxMsg, Size: uint32(len(payloadV3Single)), Payload: payloadV3Single}); err != nil {
+		t.Fatalf("handleMessage(v3 single): %v", err)
+	}
+	payloadV3Batch, _ := EncodeTxMsg(unsupportedV3Batch)
+	if err := pm.handleMessage(context.Background(), ppBatch, p2p.Msg{Code: TxMsg, Size: uint32(len(payloadV3Batch)), Payload: payloadV3Batch}); err != nil {
+		t.Fatalf("handleMessage(v3 8-block batch): %v", err)
+	}
+	if disc := pm.admitDeferredTxBatch(context.Background(), ppBatch, deferredTxBatch{blocks: unsupportedV3Batch[:1]}); disc != nil {
+		t.Fatalf("admitDeferredTxBatch(v3): %v", disc)
+	}
+	if got := beforeV3 - rbBatchedV2.Snapshot().LookupTokens; got != 0 {
+		t.Fatalf("unsupported Version=3 blocks charged %d lookups across direct/batched/deferred, want 0", got)
+	}
+
+	// Key-omitted rotation-race signature mismatch MUST NOT charge InvalidWitnessPenalty!
+	keyOmittedStale := keyOmittedBatch[0].Copy()
+	keyOmittedStale.Signature = append([]byte(nil), keyOmittedBatch[1].Signature...) // signed by kps[1], not addrs[0]'s cached kps[0]!
+	payloadStale, err := EncodeTxMsg([]*nom.AccountBlock{keyOmittedStale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeStale := rb.Snapshot().LookupTokens
+	if err := pm.handleMessage(context.Background(), pp, p2p.Msg{
+		Code:    TxMsg,
+		Size:    uint32(len(payloadStale)),
+		Payload: payloadStale,
+	}); err != nil {
+		t.Fatalf("handleMessage(keyOmittedStale): %v", err)
+	}
+	if got := beforeStale - rb.Snapshot().LookupTokens; got != 0 {
+		t.Fatalf("key-omitted rotation-race block charged %d lookups, want 0", got)
+	}
+
+	// T3-03(d/e): Valid pre-sunset dual-signed 0x81 UpgradeHybridToPureMLDSA44 rejected at
+	// post-sunset MUST NOT be penalized even if a rollback returns the live frontier to
+	// pre-sunset before penalty classification runs, while a post-sunset forged zero-Ed
+	// 0x81 upgrade returns true immediately via (sunsetKnown && sunsetAtVerify) without
+	// repeating VerifyHybridMLDSAHalfBound!
+	{
+		var hEdSeed, hMLSeed [32]byte
+		hEdSeed[0] = 0xe1
+		hMLSeed[0] = 0xe2
+		hybridKP, hErr := crypto.NewHybridEdMLDSA44KeyPair(hEdSeed[:], hMLSeed[:])
+		if hErr != nil {
+			t.Fatalf("NewHybridEdMLDSA44KeyPair: %v", hErr)
+		}
+		hybridAddr, hErr := types.DerivePQAddressFromWire(hybridKP.PublicKeyWire())
+		if hErr != nil {
+			t.Fatalf("DerivePQAddressFromWire: %v", hErr)
+		}
+		validDualUpgrade := &nom.AccountBlock{
+			Version:              2,
+			ChainIdentifier:      params.ChainIdentifier(),
+			BlockType:            nom.BlockTypeUserSend,
+			Height:               1,
+			MomentumAcknowledged: types.HashHeight{Hash: m1.Hash, Height: 1},
+			Address:              hybridAddr,
+			ToAddress:            types.AuthRegistryContract,
+			Data:                 append([]byte(nil), selManagerUpgradeHybridToPureMLDSA44[:]...),
+			PublicKey:            hybridKP.PublicKeyWire(),
+		}
+		validDualUpgrade.Hash = validDualUpgrade.ComputeHash()
+		dualSig, sErr := hybridKP.SignBound(crypto.DomainAccountBlockV2, validDualUpgrade.Hash[:])
+		if sErr != nil {
+			t.Fatalf("hybridKP.SignBound: %v", sErr)
+		}
+		validDualUpgrade.Signature = dualSig
+
+		// Live pm is pre-sunset, yet if the rejecting verification attempt occurred at
+		// sunsetAtVerify=true (and a rollback completed before classification), validDualUpgrade
+		// MUST still classify as benign (false), whereas sunsetAtVerify=false classifies a
+		// forged dual signature as stateless invalid (true) without re-running VerifyBound!
+		if pm.isStatelessInvalidV2WitnessErrAt(validDualUpgrade, nil, vmerr.ErrABSignatureInvalid, true, true) {
+			t.Fatal("valid dual-signed 0x81 upgrade rejected at post-sunset was falsely penalized after pre-sunset rollback")
+		}
+		forgedDualUpgrade := validDualUpgrade.Copy()
+		forgedDualUpgrade.Signature = append([]byte(nil), validDualUpgrade.Signature...)
+		forgedDualUpgrade.Signature[len(forgedDualUpgrade.Signature)-1] ^= 0xff
+		if !pm.isStatelessInvalidV2WitnessErrAt(forgedDualUpgrade, nil, vmerr.ErrABSignatureInvalid, false, true) {
+			t.Fatal("forged dual-signed 0x81 upgrade rejected pre-sunset failed to classify as stateless invalid")
+		}
+		if !pm.isStatelessInvalidV2WitnessErrAt(forgedDualUpgrade, nil, vmerr.ErrABSignatureInvalid, true, true) {
+			t.Fatal("forged dual-signed 0x81 upgrade rejected post-sunset failed to classify as stateless invalid")
+		}
+
+		// Forged zero-Ed 0x81 upgrade rejected at post-sunset (sunsetAtVerify=true, sunsetKnown=true)
+		// classifies as stateless invalid immediately without repeating VerifyHybridMLDSAHalfBound.
+		forgedZeroEd := validDualUpgrade.Copy()
+		halfSig, hSigErr := hybridKP.SignHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, forgedZeroEd.Hash[:])
+		if hSigErr != nil {
+			t.Fatalf("SignHybridMLDSAHalfBound: %v", hSigErr)
+		}
+		validZeroEd := forgedZeroEd.Copy()
+		validZeroEd.Signature = append([]byte(nil), halfSig...)
+		if pm.isStatelessInvalidV2WitnessErrAt(validZeroEd, nil, vmerr.ErrABSignatureInvalid, false, true) {
+			t.Fatal("valid zero-Ed 0x81 upgrade rejected pre-sunset was falsely penalized")
+		}
+		halfSig[len(halfSig)-1] ^= 0xff
+		forgedZeroEd.Signature = halfSig
+		if !pm.isStatelessInvalidV2WitnessErrAt(forgedZeroEd, nil, vmerr.ErrABSignatureInvalid, true, true) {
+			t.Fatal("forged zero-Ed 0x81 upgrade rejected post-sunset failed to classify as stateless invalid")
+		}
+	}
+
+	// 3. T3-04: the fallback to another announcer after a bad body is covered by
+	//    fetcher_fallback_test.go.
+
+	// 4. T3-04(a): ProtocolManager drops forged-signature or body-mismatched NewBlockMsg
+	//    BEFORE marking Momentum.Hash in KnownBlocks or displacing Fetcher announces. The
+	//    sender may be an honest relay that forwards before validating, so it is kept.
+	pmSeal, err := NewProtocolManager(ManagerConfig{
+		MomentumPool:           mp,
+		NomStore:               vs,
+		AccountPool:            ap,
+		Supervisor:             sup,
+		MomentumVM:             mvm,
+		SealVerifier:           stubInternalSealVerifier{},
+		Params:                 params,
+		TxBroadcastFlushWindow: -1,
+	})
+	if err != nil {
+		t.Fatalf("NewProtocolManager(sealEnabled): %v", err)
+	}
+	realTip := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_010,
+		PublicKey:       freshKP.PublicKeyWire(),
+	}
+	realTip.Hash = realTip.ComputeHash()
+	var honestAnnouncer p2p.NodeID
+	honestAnnouncer[0] = 0xc1
+	honestPP := NewProtocolPeer(&stubPeer{id: honestAnnouncer, addr: "198.51.100.193:35995"}, noopRW{}, nil)
+	pmSeal.peerSetMu.Lock()
+	pmSeal.peers[honestAnnouncer] = honestPP
+	pmSeal.peerSetMu.Unlock()
+	if n := pmSeal.fetcher.Notify(honestAnnouncer, []types.Hash{realTip.Hash}); n != 1 {
+		t.Fatalf("pmSeal.fetcher.Notify = %d, want 1", n)
+	}
+
+	forgedTip := realTip.Copy()
+	forgedTip.Signature = append([]byte{crypto.AlgMLDSA44}, bytes.Repeat([]byte{0x33}, crypto.MLDSA44SigSize)...)
+	forgedNBPayload, err := EncodeNewBlockMsg(NewBlockData{Momentum: forgedTip})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var badNBPeerID p2p.NodeID
+	badNBPeerID[0] = 0xc2
+	badNBPeer := NewProtocolPeer(&stubPeer{id: badNBPeerID, addr: "198.51.100.194:35995"}, noopRW{}, nil)
+	discErr := pmSeal.handleMessage(context.Background(), badNBPeer, p2p.Msg{
+		Code:    NewBlockMsg,
+		Size:    uint32(len(forgedNBPayload)),
+		Payload: forgedNBPayload,
+	})
+	if discErr != nil {
+		t.Fatalf("forged-seal NewBlockMsg err = %v, want nil", discErr)
+	}
+	if n := pmSeal.fetcher.QueuedLen(); n != 0 {
+		t.Fatalf("forged-seal NewBlockMsg was queued for import (%d queued)", n)
+	}
+	if badNBPeer.Queue().KnownBlocks().Has(realTip.Hash) {
+		t.Fatal("forged-seal NewBlockMsg marked canonical Momentum.Hash in KnownBlocks")
+	}
+	if pmSeal.reorg.Quarantine().IsQuarantined(badNBPeerID) {
+		t.Fatal("forged-seal NewBlockMsg relay was quarantined")
+	}
+	pmSeal.fetcher.mu.Lock()
+	_, stillTracked := pmSeal.fetcher.announces[realTip.Hash]
+	pmSeal.fetcher.mu.Unlock()
+	if !stillTracked {
+		t.Fatal("forged-seal NewBlockMsg displaced honest announcer from Fetcher.announces")
+	}
+}
+
+type stubInternalSealVerifier struct{}
+
+func (stubInternalSealVerifier) VerifySeal(*chain.MomentumStore, *nom.Momentum) error { return nil }
+func (stubInternalSealVerifier) MaxReorgDepth(uint64, uint64) uint64                  { return 30 }

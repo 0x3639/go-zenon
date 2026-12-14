@@ -71,6 +71,12 @@ type fetchedBlock struct {
 type queuedMomentum struct {
 	height    uint64
 	requested bool // see fetchedBlock.requested
+	// server is the peer that served a requested momentum. fallbacks lists, in
+	// announcement order, up to FetcherMaxAnnouncersPerHash others that announced
+	// it. They are asked if the import fails because of the body server sent, and
+	// are charged nothing until then.
+	server    p2p.NodeID
+	fallbacks []p2p.NodeID
 }
 
 type peerHeadKey struct {
@@ -256,6 +262,10 @@ type FetcherConfig struct {
 //     being imported is requested only if that import fails. go-zenon v0.0.10
 //     and this node send legacy peers both messages, so asking at once would
 //     download most momentums twice.
+//   - The momentum hash does not commit to the v2 witnesses of its account
+//     blocks, so a peer can serve a bad body for a valid hash. The other
+//     announcers of a requested momentum are remembered until it is imported,
+//     and asked if it fails without condemning the hash.
 //   - Replies are routed through Filter once the Downloader took the
 //     momentums of its sync session, so every other momentum the Fetcher
 //     requested reaches it individually, whatever the size of the reply.
@@ -491,11 +501,22 @@ func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested
 	}
 
 	f.queued = append(f.queued, fetchedBlock{origin: origin, dm: dm, requested: requested})
-	f.queuedByHash[m.Hash] = queuedMomentum{height: m.Height, requested: requested}
+	q := queuedMomentum{height: m.Height, requested: requested}
+	if requested {
+		q.server = origin
+	}
+	f.queuedByHash[m.Hash] = q
 	f.peerHeadCounts[key]++
 	// An unsolicited momentum may be an altered copy of the announced one, so
 	// the fetch goes on until the momentum has been imported.
 	if ent, ok := f.announces[m.Hash]; ok && requested {
+		waiting := ent.peers[ent.next-1:]
+		if ent.expired(f.clock.Now()) {
+			waiting = waiting[1:] // the current announcer used up its time
+		}
+		for _, p := range waiting {
+			f.parkLocked(p, m.Hash)
+		}
 		f.forgetLocked(m.Hash, ent)
 	}
 	f.mu.Unlock()
@@ -512,7 +533,8 @@ func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested
 // FetcherMaxAnnouncersPerHash peers per hash), and is asked if the earlier
 // announcers fail to deliver (LUP-186). Being the current announcer or an
 // alternate of a hash each costs one unit of the peer's
-// FetcherMaxAnnouncesPerPeer allowance.
+// FetcherMaxAnnouncesPerPeer allowance. While a requested copy of a hash is
+// queued or being imported, peerID is only remembered as a fallback, at no cost.
 //
 // Work per call is bounded: only the first MaxHashFetch hashes (the most one
 // NewBlockHashesMsg may carry) are inspected, and each at most once.
@@ -553,8 +575,9 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	}
 
 	var (
-		created    []sendItem // entries this call created
-		joined     []sendItem // entries this call added peerID to as an alternate
+		created    []sendItem   // entries this call created
+		joined     []sendItem   // entries this call added peerID to as an alternate
+		parked     []types.Hash // hashes this call made peerID a fallback of
 		candidates []types.Hash
 		known      []bool
 		seen       map[types.Hash]struct{}
@@ -573,7 +596,7 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		now := f.clock.Now()
 		f.mu.Lock()
 		if f.stopped {
-			f.undoNotifyLocked(peerID, created, joined, now)
+			f.undoNotifyLocked(peerID, created, joined, parked, now)
 			f.mu.Unlock()
 			return 0
 		}
@@ -590,6 +613,10 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 			h := hashes[next]
 			next++
 			if h == types.ZeroHash {
+				continue
+			}
+			if f.parkLocked(peerID, h) {
+				parked = append(parked, h)
 				continue
 			}
 			ok, expired := f.announceableLocked(peerID, h, now)
@@ -633,7 +660,7 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		now = f.clock.Now()
 		f.mu.Lock()
 		if f.stopped {
-			f.undoNotifyLocked(peerID, created, joined, now)
+			f.undoNotifyLocked(peerID, created, joined, parked, now)
 			f.mu.Unlock()
 			return 0
 		}
@@ -644,6 +671,10 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 				if ent, tracked := f.announces[h]; tracked {
 					f.forgetLocked(h, ent)
 				}
+				continue
+			}
+			if f.parkLocked(peerID, h) {
+				parked = append(parked, h)
 				continue
 			}
 			ok, expired := f.announceableLocked(peerID, h, now)
@@ -704,6 +735,28 @@ func (f *Fetcher) announceLocked(peerID p2p.NodeID, h types.Hash, now time.Time)
 		f.scheduleLocked(h, ent, now)
 	}
 	return sendItem{hash: h, id: ent.id}, true
+}
+
+// parkLocked remembers peerID as a fallback for h and reports whether it did. It
+// does so only while a copy of h that another peer served on request is queued or
+// being imported. f.mu must be held.
+func (f *Fetcher) parkLocked(peerID p2p.NodeID, h types.Hash) bool {
+	q := f.queuedByHash[h]
+	if !q.requested || q.server == peerID || len(q.fallbacks) >= FetcherMaxAnnouncersPerHash || slices.Contains(q.fallbacks, peerID) {
+		return false
+	}
+	q.fallbacks = append(q.fallbacks, peerID)
+	f.queuedByHash[h] = q
+	return true
+}
+
+// unparkLocked takes back parkLocked. f.mu must be held.
+func (f *Fetcher) unparkLocked(peerID p2p.NodeID, h types.Hash) {
+	q := f.queuedByHash[h]
+	if i := slices.Index(q.fallbacks, peerID); i >= 0 {
+		q.fallbacks = slices.Delete(q.fallbacks, i, i+1)
+		f.queuedByHash[h] = q
+	}
 }
 
 // announceableLocked reports whether peerID announcing h may record anything:
@@ -787,7 +840,10 @@ func (f *Fetcher) sweepExpiredLocked(now time.Time) bool {
 // call created do, is handed to the next announcer or forgotten; peerID is
 // removed from the others. An entry that was dropped and recorded again has
 // another id and is left alone. f.mu must be held.
-func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem, now time.Time) {
+func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem, parked []types.Hash, now time.Time) {
+	for _, h := range parked {
+		f.unparkLocked(peerID, h)
+	}
 	for _, it := range slices.Concat(joined, created) {
 		ent := f.announces[it.hash]
 		if ent == nil || ent.id != it.id {
@@ -838,6 +894,12 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, clai
 	if len(f.announces) == 0 && len(claimed) == 0 {
 		f.mu.Unlock()
 		return nil, blocks
+	}
+	for h := range claimed {
+		if q := f.queuedByHash[h]; len(q.fallbacks) > 0 {
+			q.fallbacks = nil // the sync session imports it
+			f.queuedByHash[h] = q
+		}
 	}
 	var (
 		got      map[types.Hash]struct{}
@@ -920,6 +982,9 @@ func (f *Fetcher) UnregisterPeer(peerID p2p.NodeID) {
 	now := f.clock.Now()
 
 	f.mu.Lock()
+	for h := range f.queuedByHash {
+		f.unparkLocked(peerID, h)
+	}
 	if f.announcesByPr[peerID] > 0 {
 		var asked []types.Hash
 		for h, ent := range f.announces {
@@ -987,24 +1052,34 @@ func (f *Fetcher) popNext() (fetchedBlock, bool) {
 
 // finishImport takes item out of queuedByHash. If the momentum is canonical now
 // it stops tracking its hash, and otherwise gets a request sent that was held
-// back for the import.
-func (f *Fetcher) finishImport(item fetchedBlock) {
+// back for the import. With askOthers set, the peers that announced a requested
+// momentum besides the one that served it are asked for it.
+func (f *Fetcher) finishImport(item fetchedBlock, askOthers bool) {
 	h := item.dm.Momentum.Hash
 	known := f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h)
+	now := f.clock.Now()
 	f.mu.Lock()
-	if f.queuedByHash[h].requested == item.requested { // else a requested copy is still queued
+	q := f.queuedByHash[h]
+	if q.requested == item.requested { // else a requested copy is still queued
 		delete(f.queuedByHash, h)
 	}
 	ent := f.announces[h]
-	held := ent != nil && ent.state == fetchHeld
+	send := !known && ent != nil && ent.state == fetchHeld
 	switch {
 	case ent != nil && known:
 		f.forgetLocked(h, ent)
-	case held:
-		f.scheduleLocked(h, ent, f.clock.Now())
+	case send:
+		f.scheduleLocked(h, ent, now)
+	case askOthers && !known && item.requested && ent == nil:
+		for _, p := range q.fallbacks {
+			if f.announcesByPr[p] < FetcherMaxAnnouncesPerPeer {
+				f.announceLocked(p, h, now)
+				send = true
+			}
+		}
 	}
 	f.mu.Unlock()
-	if held && !known {
+	if send {
 		f.kickSends()
 	}
 }
@@ -1297,8 +1372,13 @@ func (f *Fetcher) sender(ctx context.Context) {
 // unsolicited: go-zenon up to v0.0.10 forwards a momentum before validating it,
 // so the deliverer is usually an honest relay and never provably the author.
 // go-zenon's fetcher has no rejection hook for the same reason.
+//
+// When a requested momentum is rejected for its body alone, another announcer may
+// hold a good copy and is asked for it. A hash that is invalid itself is not asked
+// for again, as its rejection would then be held against the next announcer too.
 func (f *Fetcher) importOne(ctx context.Context, item fetchedBlock) {
-	defer f.finishImport(item)
+	askOthers := false
+	defer func() { f.finishImport(item, askOthers) }()
 	if item.requested && f.cfg.HasMomentum != nil && f.cfg.HasMomentum(item.dm.Momentum.Hash) {
 		return // imported while it was queued, usually from the unsolicited copy before it
 	}
@@ -1321,8 +1401,12 @@ func (f *Fetcher) importOne(ctx context.Context, item fetchedBlock) {
 				}
 				return
 			}
-			if rej, ok := IsSideChainRejected(err); ok && f.cfg.DropPeer != nil {
-				f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
+			if rej, ok := IsSideChainRejected(err); ok {
+				askOthers = !errors.Is(rej.Cause, ErrBatchRejectedCandidate) &&
+					!shouldBlacklistMomentumHash(item.dm.Momentum, rej.Cause)
+				if f.cfg.DropPeer != nil {
+					f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
+				}
 			}
 			return
 		}

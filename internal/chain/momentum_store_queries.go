@@ -460,6 +460,17 @@ func (ms *MomentumStore) GetAccountBlockByHash(blockHash types.Hash) (*nom.Accou
 // frontierIdentifierKey is a read-only 1-byte key avoiding slice heap escapes on hot reads.
 var frontierIdentifierKey = [1]byte{KeyFrontierIdentifier}
 
+// FrontierView returns the underlying immutable *storage.FrontierView when ms
+// is a read-only store directly backed by one (and nil when backed by a staging
+// overlay or custom KVReader).
+func (ms *MomentumStore) FrontierView() *storage.FrontierView {
+	if ms == nil || ms.overlay != nil {
+		return nil
+	}
+	view, _ := ms.reader.(*storage.FrontierView)
+	return view
+}
+
 // frontierFromPinnedView extracts (Hash, Height) directly from an immutable
 // *storage.FrontierView with 0 store reads and 0 heap allocations.
 func (ms *MomentumStore) frontierFromPinnedView() (types.HashHeight, bool) {

@@ -1299,13 +1299,40 @@ func (rm *ReorgManager) RecoverPreAnchorChain(
 			}
 			if dm.Momentum.Height == liveAnchor.Height {
 				if dm.Momentum.Hash != types.Hash(liveAnchor.MomentumHash) {
+					culprit := session
+					if dm.Momentum.ComputeHash() != dm.Momentum.Hash && !it.Deliverer.IsZero() {
+						culprit = it.Deliverer
+					}
 					return ReorgOutcome{
 						Imported:   totalImported,
 						Reorged:    rollbackDepth > 0,
 						RolledBack: rollbackDepth,
 						NewHeight:  rm.mp.Height(),
 						NewHash:    rm.mp.Hash(),
-					}, rm.rejectOrigin(session, dm.Momentum, ErrSunsetAnchorMismatch)
+					}, rm.rejectOrigin(culprit, dm.Momentum, ErrSunsetAnchorMismatch)
+				}
+				if dm.Momentum.ComputeHash() != dm.Momentum.Hash {
+					culprit := session
+					if !it.Deliverer.IsZero() {
+						culprit = it.Deliverer
+					}
+					return ReorgOutcome{
+						Imported:   totalImported,
+						Reorged:    rollbackDepth > 0,
+						RolledBack: rollbackDepth,
+						NewHeight:  rm.mp.Height(),
+						NewHash:    rm.mp.Hash(),
+					}, rm.rejectOrigin(culprit, dm.Momentum, vmerr.ErrMHashInvalid)
+				}
+				if dm.Momentum.StateRoot != types.Hash(liveAnchor.StateRoot) {
+					return ReorgOutcome{
+						Imported:   totalImported,
+						Reorged:    rollbackDepth > 0,
+						RolledBack: rollbackDepth,
+						NewHeight:  rm.mp.Height(),
+						NewHash:    rm.mp.Hash(),
+					}, fmt.Errorf("%w: authentic anchor momentum %s has StateRoot %s != configured %s",
+						ErrInvalidSunsetAnchorConfig, dm.Momentum.Hash, dm.Momentum.StateRoot, types.Hash(liveAnchor.StateRoot))
 				}
 				seenAnchor = true
 			}

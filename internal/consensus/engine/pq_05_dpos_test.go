@@ -513,3 +513,162 @@ func TestPQ05_VerifyMomentumProducer_UnrotatedSunsetAndCached0x02Mismatch(t *tes
 		t.Fatalf("L-2 SetParams custom sunset spork ID ignored: %v", err)
 	}
 }
+
+func TestTier3_ConsensusSwitcherResolveProducerAndPreV3StateRootRejection(t *testing.T) {
+	t.Parallel()
+
+	const T0 uint64 = 1_700_000_000
+	tk := election.Ticker{
+		GenesisTs:     T0,
+		TickDuration:  300,
+		BlockTime:     10,
+		NodeCount:     30,
+		RandCount:     15,
+		EpochDuration: 1200,
+	}
+
+	var seedA [32]byte
+	seedA[0] = 0x51
+	privA := ed25519.NewKeyFromSeed(seedA[:])
+	pubA := privA.Public().(ed25519.PublicKey)
+	addrA := types.PubKeyToAddress(pubA)
+
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := params.Config()
+
+	nomKV := storage.NewMemEngine()
+	defer nomKV.Close()
+	vs, err := storage.NewVersionedStore(nomKV, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vs.Close()
+
+	v2SporkID := types.Hash{0xc2, 0x02}
+	impl := chain.ImplementedSporksMapFromParams(params)
+	impl[v2SporkID] = true
+	sporkIdx := chain.NewSporkIndexWithImplemented(impl)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:   vs,
+		SporkIndex: sporkIdx,
+		Params:     params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mp.Close()
+
+	genPatch := storage.NewPatch()
+	rec := chain.PillarInfoRecord{
+		Name:                  "pillar-t3",
+		BlockProducingAddress: addrA,
+		RewardWithdrawAddress: addrA,
+		StakeAddress:          addrA,
+		Amount:                common.FromUint64(1_500_000_000_000),
+		RegistrationTime:      int64(T0),
+	}
+	encP, _ := rec.EncodeABI()
+	nameHash := crypto.SHA3256([]byte("pillar-t3"))
+	pKey := append([]byte{chain.PrefixMomentumAccountStore}, types.PillarContract[:]...)
+	pKey = append(pKey, chain.PrefixAccountContractStorage, 0x01)
+	pKey = append(pKey, nameHash[:]...)
+	genPatch.Put(pKey, encP)
+
+	var backer types.Address
+	backer[19] = 0x01
+	encD, _ := chain.EncodeDelegationInfo("pillar-t3")
+	dKey := append([]byte{chain.PrefixMomentumAccountStore}, types.PillarContract[:]...)
+	dKey = append(dKey, chain.PrefixAccountContractStorage, 0x04)
+	dKey = append(dKey, backer[:]...)
+	genPatch.Put(dKey, encD)
+	zKey := append([]byte{chain.PrefixMomentumZnnBalance}, backer[:]...)
+	b32 := common.FromUint64(500).ToBytes32()
+	genPatch.Put(zKey, b32[:])
+
+	for _, sp := range []struct {
+		id   types.Hash
+		name string
+		enfH uint64
+	}{
+		{types.Hash(cfg.StateRootSporkID), "sr", 3},
+		{v2SporkID, "cons-v2", 5},
+	} {
+		sr := chain.SporkRecord{ID: sp.id, Name: sp.name, Description: sp.name, Activated: true, EnforcementHeight: sp.enfH}
+		enc, _ := sr.EncodeABI()
+		sKey := append([]byte{chain.PrefixMomentumAccountStore}, types.SporkContract[:]...)
+		sKey = append(sKey, chain.PrefixAccountContractStorage, 0x01)
+		sKey = append(sKey, sp.id[:]...)
+		genPatch.Put(sKey, enc)
+	}
+
+	genMom := &nom.Momentum{Version: 1, ChainIdentifier: params.ChainIdentifier(), Height: 1, TimestampUnix: T0, PublicKey: pubA}
+	genMom.Hash = genMom.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: genMom},
+		Changes:  genPatch,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	consDB := storage.NewMemEngine()
+	defer consDB.Close()
+	elStore, _ := election.NewElectionStore(consDB, 32)
+	ptStore, _ := points.NewPointStore(consDB, elStore, tk, mp.DelegationIndex(), mp, 32)
+	dpos, err := NewLegacyDposV1(elStore, ptStore, tk, mp.DelegationIndex(), mp.DelegationIndex(), mp)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dpos.SetParams(params)
+	if err := dpos.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = dpos.Stop() }()
+
+	ms, rel := mp.GetFrontierMomentumStore()
+	defer rel()
+
+	slotTs := tk.SlotStart(0, 1)
+
+	// 1. T3-08(b): Before StateRootSpork (H=2 < 3), Version=2 verifies cleanly and Version=3 is rejected;
+	//    AT StateRootSpork (H=3 >= 3), Version=2 (< 3) MUST be rejected by standalone LegacyDposV1.VerifyMomentumProducer!
+	if err := dpos.VerifyMomentumProducer(ms, &nom.Momentum{Version: 2, Height: 2, TimestampUnix: slotTs, PublicKey: pubA}); err != nil {
+		t.Fatalf("H=2 pre-StateRootSpork Version=2 rejected: %v", err)
+	}
+	if err := dpos.VerifyMomentumProducer(ms, &nom.Momentum{Version: 3, Height: 2, TimestampUnix: slotTs, PublicKey: pubA}); !errors.Is(err, ErrMProducerInvalid) {
+		t.Fatalf("H=2 pre-StateRootSpork Version=3 err = %v, want ErrMProducerInvalid", err)
+	}
+	if err := dpos.VerifyMomentumProducer(ms, &nom.Momentum{Version: 2, Height: 3, TimestampUnix: slotTs, PublicKey: pubA}); !errors.Is(err, ErrMProducerInvalid) {
+		t.Fatalf("H=3 post-StateRootSpork Version=2 err = %v, want ErrMProducerInvalid", err)
+	}
+	if err := dpos.VerifyMomentumProducer(ms, &nom.Momentum{Version: 3, Height: 3, TimestampUnix: slotTs, PublicKey: pubA}); err != nil {
+		t.Fatalf("H=3 post-StateRootSpork Version=3 rejected: %v", err)
+	}
+
+	// 2. T3-08(a): ConsensusSwitcher.ResolveMomentumProducer delegates to v1 pre-cutover (H=4 < 5),
+	//    and fails closed returning (ZeroAddress, false) post-cutover (H=5 >= 5) when v2 is not configured,
+	//    both with sporkIdx and with sporkIdx == nil (ms fallback)!
+	sw, err := NewConsensusSwitcher(dpos, v2SporkID, sporkIdx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotAddr, ok := sw.ResolveMomentumProducer(ms, &nom.Momentum{Version: 3, Height: 4, TimestampUnix: slotTs, PublicKey: pubA})
+	if !ok || gotAddr != addrA {
+		t.Fatalf("pre-cutover ResolveMomentumProducer(H=4) = (%s, %v), want (%s, true)", gotAddr, ok, addrA)
+	}
+	if gotAddr, ok := sw.ResolveMomentumProducer(ms, &nom.Momentum{Version: 3, Height: 5, TimestampUnix: slotTs, PublicKey: pubA}); ok || gotAddr != types.ZeroAddress {
+		t.Fatalf("post-cutover ResolveMomentumProducer(H=5, nil v2) = (%s, %v), want (ZeroAddress, false)", gotAddr, ok)
+	}
+
+	swNoIdx, err := NewConsensusSwitcher(dpos, v2SporkID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotAddr, ok := swNoIdx.ResolveMomentumProducer(ms, &nom.Momentum{Version: 3, Height: 5, TimestampUnix: slotTs, PublicKey: pubA}); ok || gotAddr != types.ZeroAddress {
+		t.Fatalf("post-cutover ResolveMomentumProducer(H=5, nil sporkIdx -> ms fallback) = (%s, %v), want (ZeroAddress, false)", gotAddr, ok)
+	}
+}

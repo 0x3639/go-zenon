@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/ed25519"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
@@ -1123,6 +1125,256 @@ func TestPQ06_SunsetAnchor_LargeScaleSync_ShortHeaderReply_PreAnchorFetcherRefus
 		func() ([]protocol.AttributedMomentum, error) { return nil, nil },
 	); !errors.Is(postErr, protocol.ErrSunsetAnchorRollback) {
 		t.Fatalf("post-anchor RecoverPreAnchorChain(fork=1 < 750) = %v, want ErrSunsetAnchorRollback", postErr)
+	}
+}
+
+func TestTier3_PreAnchorPipelinedHoldSpanTransitionAndRecoverAttribution(t *testing.T) {
+	t.Parallel()
+
+	defaultCfg := common.AlphanetParams().Config()
+	newAnchorEnv := func() (*protoTestEnv, types.Hash) {
+		e := newProtoTestEnvWith(t, nil, protoTestEnvOptions{
+			params: pqTestParams(t),
+			extraGenesis: func(p *storage.Patch) {
+				for _, item := range []struct {
+					id   [32]byte
+					name string
+				}{
+					{defaultCfg.DynamicPlasmaSporkID, "dp"},
+					{defaultCfg.StateRootSporkID, "stateroot"},
+				} {
+					raw, err := spork.ABI().PackVariable("sporkInfo", types.Hash(item.id), item.name, item.name, true, uint64(2))
+					if err != nil {
+						t.Fatal(err)
+					}
+					k := spork.SporkInfoKey(types.Hash(item.id))
+					pref := chain.AccountStorePrefix(types.SporkContract)
+					full := make([]byte, 0, len(pref)+1+len(k))
+					full = append(full, pref[:]...)
+					full = append(full, chain.PrefixAccountContractStorage)
+					full = append(full, k[:]...)
+					p.Put(full, raw)
+				}
+			},
+		})
+		v1 := e.nomStore.AcquireView()
+		root, err := smt.ComputeEphemeralStateRoot(v1, nil)
+		v1.Release()
+		if err != nil || root == types.ZeroHash {
+			t.Fatalf("ComputeEphemeralStateRoot: %v", err)
+		}
+		return e, root
+	}
+
+	// 1. T3-01: Sync across the MaxPreAnchorHoldSpan boundary where earlier chunks
+	//    import via async sessionImporter (anchor.Height - curH > MaxPreAnchorHoldSpan,
+	//    holding inFlightChunks > 0 while blocks continue arriving!) and subsequent blocks
+	//    enter preAnchorActive (anchor.Height - curH <= MaxPreAnchorHoldSpan):
+	//    Downloader MUST drain inFlightChunks == 0 before checking forkCanonical on the
+	//    first pre-anchor staged block so curH refreshes cleanly without false ErrBatchMisplaced!
+	const anchorSpanH = protocol.MaxPreAnchorHoldSpan + 300
+	const totalSpanH = anchorSpanH + 5
+	hashesByNum := make(map[uint64]types.Hash, totalSpanH)
+	blocksByHash := make(map[types.Hash]*nom.DetailedMomentum, totalSpanH)
+
+	genMom := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: 1,
+		Height:          1,
+		TimestampUnix:   1_700_000_000,
+	}
+	genMom.Hash = genMom.ComputeHash()
+	prevHash := genMom.Hash
+	fakeRoot := types.Hash{0x77}
+	var anchorSpanMom, tipMom *nom.Momentum
+	for h := uint64(2); h <= totalSpanH; h++ {
+		m := &nom.Momentum{
+			Version:         3,
+			ChainIdentifier: 1,
+			PreviousHash:    prevHash,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h,
+			StateRoot:       fakeRoot,
+		}
+		m.Hash = m.ComputeHash()
+		dm := &nom.DetailedMomentum{Momentum: m}
+		hashesByNum[h] = m.Hash
+		blocksByHash[m.Hash] = dm
+		prevHash = m.Hash
+		if h == anchorSpanH {
+			anchorSpanMom = m
+		}
+		if h == totalSpanH {
+			tipMom = m
+		}
+	}
+
+	paramsSpan, err := pqTestParams(t).With(func(c *common.ProtocolParamsConfig) {
+		c.SunsetAnchor = common.SunsetAnchorCheckpoint{
+			Enabled:       true,
+			Height:        anchorSpanMom.Height,
+			MomentumHash:  [32]byte(anchorSpanMom.Hash),
+			StateRoot:     [32]byte(anchorSpanMom.StateRoot),
+			CommitteeHash: [32]byte{0x44},
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		chainMu sync.Mutex
+		curHash = genMom.Hash
+		curH    = uint64(1)
+		canon   = map[types.Hash]uint64{genMom.Hash: 1}
+	)
+	dlSpan := protocol.NewDownloader(protocol.DownloaderConfig{
+		CurrentHead: func() (types.Hash, uint64) {
+			chainMu.Lock()
+			defer chainMu.Unlock()
+			return curHash, curH
+		},
+		HasMomentum: func(h types.Hash) bool {
+			chainMu.Lock()
+			defer chainMu.Unlock()
+			_, ok := canon[h]
+			return ok
+		},
+		ImportBatch: func(_ context.Context, _ protocol.BatchAttribution, batch []*nom.DetailedMomentum) (protocol.ReorgOutcome, error) {
+			// Pause briefly so ready blocks across the MaxPreAnchorHoldSpan boundary
+			// arrive while this async sessionImporter chunk is still in flight!
+			time.Sleep(15 * time.Millisecond)
+			chainMu.Lock()
+			defer chainMu.Unlock()
+			for _, dm := range batch {
+				if dm.Momentum.Height != curH+1 || dm.Momentum.PreviousHash != curHash {
+					return protocol.ReorgOutcome{}, protocol.ErrBatchMisplaced
+				}
+				curH = dm.Momentum.Height
+				curHash = dm.Momentum.Hash
+				canon[curHash] = curH
+			}
+			return protocol.ReorgOutcome{Imported: len(batch), NewHeight: curH, NewHash: curHash}, nil
+		},
+		RecoverPreAnchor: func(_ context.Context, _ p2p.NodeID, forkHH types.HashHeight, _ *nom.Momentum, nextChunk func() ([]protocol.AttributedMomentum, error)) (protocol.ReorgOutcome, error) {
+			chainMu.Lock()
+			if forkHH.Height != curH || forkHH.Hash != curHash {
+				chainMu.Unlock()
+				return protocol.ReorgOutcome{}, protocol.ErrBatchMisplaced
+			}
+			chainMu.Unlock()
+			imported := 0
+			for {
+				chunk, cErr := nextChunk()
+				if cErr != nil {
+					return protocol.ReorgOutcome{}, cErr
+				}
+				if len(chunk) == 0 {
+					break
+				}
+				chainMu.Lock()
+				for _, it := range chunk {
+					m := it.Detailed.Momentum
+					if m.Height != curH+1 || m.PreviousHash != curHash {
+						chainMu.Unlock()
+						return protocol.ReorgOutcome{}, protocol.ErrBatchNonContiguous
+					}
+					curH = m.Height
+					curHash = m.Hash
+					canon[curHash] = curH
+					imported++
+				}
+				chainMu.Unlock()
+			}
+			chainMu.Lock()
+			h, hh := curH, curHash
+			chainMu.Unlock()
+			return protocol.ReorgOutcome{Imported: imported, NewHeight: h, NewHash: hh}, nil
+		},
+		Params: paramsSpan,
+	})
+	peerSpan := &mockSyncPeer{
+		id:           makeNodeID(881),
+		headHash:     tipMom.Hash,
+		headHeight:   tipMom.Height,
+		hashesByNum:  hashesByNum,
+		blocksByHash: blocksByHash,
+		dl:           dlSpan,
+	}
+	dlSpan.RegisterPeer(peerSpan)
+	if err := dlSpan.SynchroniseWith(context.Background(), peerSpan); err != nil {
+		t.Fatalf("SynchroniseWith across MaxPreAnchorHoldSpan boundary failed: %v", err)
+	}
+	chainMu.Lock()
+	gotH, gotHash := curH, curHash
+	chainMu.Unlock()
+	if gotH != tipMom.Height || gotHash != tipMom.Hash {
+		t.Fatalf("post-sync head = (%d, %s), want (%d, %s)", gotH, gotHash, tipMom.Height, tipMom.Hash)
+	}
+
+	// 2. T3-02: RecoverPreAnchorChain streamed anchor validation blames a lying helper deliverer
+	//    (NOT the honest session peer!) when ComputeHash() != Hash at liveAnchor.Height!
+	envAttr, rootAttr := newAnchorEnv()
+	defer envAttr.close()
+	shortChain := buildV3EmptyForkChain(t, envAttr.producer, envAttr.params.ChainIdentifier(), rootAttr, envAttr.genesis, 3, 10)
+	anchor4 := shortChain[2].Momentum // Height == 4
+	paramsAttr, err := envAttr.params.With(func(c *common.ProtocolParamsConfig) {
+		c.SunsetAnchor = common.SunsetAnchorCheckpoint{
+			Enabled:       true,
+			Height:        anchor4.Height,
+			MomentumHash:  [32]byte(anchor4.Hash),
+			StateRoot:     [32]byte(anchor4.StateRoot),
+			CommitteeHash: [32]byte{0x55},
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmAttr, err := protocol.NewReorgManager(protocol.ReorgConfig{
+		MomentumPool: envAttr.mp,
+		NomStore:     envAttr.nomStore,
+		AccountPool:  envAttr.ap,
+		MomentumVM:   envAttr.mvm,
+		SealVerifier: &staticAndProducerSealVerifier{expectedPub: envAttr.producer.pub},
+		Params:       paramsAttr,
+		Clock:        envAttr.clock,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sessionID := makeNodeID(882)
+	lyingHelperID := makeNodeID(883)
+	tamperedAnchor := shortChain[2].Momentum.Copy()
+	tamperedAnchor.StateRoot[0] ^= 0xff // Hash still equals anchor4.Hash, so ComputeHash() != Hash!
+	sentOnce := false
+	_, recErr := rmAttr.RecoverPreAnchorChain(
+		context.Background(),
+		sessionID,
+		envAttr.genesis.Identifier(),
+		anchor4,
+		func() ([]protocol.AttributedMomentum, error) {
+			if sentOnce {
+				return nil, nil
+			}
+			sentOnce = true
+			return []protocol.AttributedMomentum{
+				{Detailed: shortChain[0], Deliverer: sessionID},
+				{Detailed: shortChain[1], Deliverer: sessionID},
+				{Detailed: &nom.DetailedMomentum{Momentum: tamperedAnchor}, Deliverer: lyingHelperID},
+			}, nil
+		},
+	)
+	rej, ok := protocol.IsSideChainRejected(recErr)
+	if !ok || rej.OriginPeer != lyingHelperID || !errors.Is(rej.Cause, vmerr.ErrMHashInvalid) {
+		t.Fatalf("RecoverPreAnchorChain(tampered anchor body) = %v (rej=%+v), want OriginPeer=%s ErrMHashInvalid",
+			recErr, rej, lyingHelperID.ShortHex())
+	}
+	if rmAttr.Quarantine().IsQuarantined(sessionID) {
+		t.Fatal("honest session peer was erroneously quarantined for helper's tampered anchor delivery")
+	}
+	if !rmAttr.Quarantine().IsQuarantined(lyingHelperID) {
+		t.Fatal("lying helper deliverer was not quarantined")
 	}
 }
 

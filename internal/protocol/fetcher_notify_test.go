@@ -707,7 +707,7 @@ func TestFetcherNotifyMatchesLegacyModel(t *testing.T) {
 					break
 				}
 				x := item.dm.Momentum.Hash
-				h.f.finishImport(item)
+				h.f.finishImport(item, false)
 				if !queued[x] {
 					t.Fatalf("round %d: popped %x, which the model never queued", r, x[:])
 				}

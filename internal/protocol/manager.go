@@ -13,6 +13,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/consensus/engine"
+	"github.com/zenon-network/go-zenon/internal/crypto"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/p2p"
 	"github.com/zenon-network/go-zenon/internal/pow"
@@ -21,6 +22,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/types"
 	"github.com/zenon-network/go-zenon/internal/vm/supervisor"
 	"github.com/zenon-network/go-zenon/internal/vm/verifier"
+	"github.com/zenon-network/go-zenon/internal/vm/vmerr"
 )
 
 // StatusHandshakeTimeout is the simultaneous StatusMsg exchange deadline (spec/08 §2.1).
@@ -939,12 +941,20 @@ func (pm *ProtocolManager) handleMessage(ctx context.Context, pp *ProtocolPeer, 
 			// poisoning KnownBlocks for the canonical Momentum.Hash.
 			return nil
 		}
-		pp.queue.MarkKnownBlock(nb.Momentum.Hash)
-		pp.SetRelayed(nb.Momentum)
 		dm := &nom.DetailedMomentum{
 			Momentum:      nb.Momentum,
 			AccountBlocks: nb.AccountBlocks,
 		}
+		if !pm.preverifyNewBlock(dm) {
+			// An altered copy must not take the place of the announced momentum,
+			// neither in KnownBlocks nor in the Fetcher. pp is not at fault and may
+			// still hold the valid one (see relayFailed).
+			pp.SetRelayed(nb.Momentum)
+			pp.SetRelayedUnimported(nb.Momentum.Height)
+			return nil
+		}
+		pp.queue.MarkKnownBlock(nb.Momentum.Hash)
+		pp.SetRelayed(nb.Momentum)
 		if _, err := pm.fetcher.Enqueue(pp.ID(), dm); err != nil {
 			pp.SetRelayedUnimported(nb.Momentum.Height)
 		}
@@ -1051,6 +1061,34 @@ func (pm *ProtocolManager) releaseGossipPreverifySlots(n int) {
 	}
 }
 
+// preverifyNewBlock reports whether an unsolicited momentum is worth queueing:
+// its hash and producer signature are valid and its body matches its header.
+func (pm *ProtocolManager) preverifyNewBlock(dm *nom.DetailedMomentum) bool {
+	if pipeline.ValidateStructuralCorrespondence(dm) != nil {
+		return false
+	}
+	var keyCache *chain.ActiveKeyCache
+	if pm.mp != nil {
+		keyCache = pm.mp.ActiveKeyCache()
+	}
+	pv := verifier.PreverifyMomentumWithCache(dm.Momentum, keyCache)
+	return pv != nil && pv.HashOK && pv.ValidMask&verifier.PreverifySig != 0 && pv.SigOK
+}
+
+func (pm *ProtocolManager) configuredAccountBlockVersions() (v1, v2 uint64) {
+	v1, v2 = 1, 2
+	if pm != nil && pm.params != nil {
+		cfg := pm.params.Config()
+		if cfg.AccountBlockVersion != 0 {
+			v1 = cfg.AccountBlockVersion
+		}
+		if cfg.AccountBlockVersionV2 != 0 {
+			v2 = cfg.AccountBlockVersionV2
+		}
+	}
+	return v1, v2
+}
+
 // preverifyGossipTxBatch screens out duplicate hashes, malformed structure,
 // already-committed/pooled blocks, far embedded acks, and underpriced post-DP
 // spam before fanning out stateless SHA3/Ed25519/PoW pre-verification across a
@@ -1068,20 +1106,30 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 	if ms == nil {
 		return nil
 	}
+	defer release()
+
 	frontier, fErr := ms.FrontierHeader()
 	if fErr != nil {
 		frontier = nil
 	}
 	var (
 		isDP            bool
+		isPQ            bool
+		isPostSunset    bool
+		incHeight       uint64
 		pF, pW          uint64 = pow.MinResourcePrice, pow.MinResourcePrice
 		grace           chain.PriceGrace
 		expectedChainID uint64
 	)
 	if frontier != nil {
 		expectedChainID = frontier.ChainIdentifier
+		incHeight = frontier.Height + 1
 		if sporkIdx := pm.mp.SporkIndex(); sporkIdx != nil {
 			isDP = sporkIdx.IsSporkActiveAt(frontier.Height, pm.dpSporkID())
+		}
+		if incMask, mErr := ms.SporkMaskAtHeight(incHeight, pm.params); mErr == nil {
+			isPQ = (incMask & common.SporkBitPQAccounts) != 0
+			isPostSunset = (incMask & common.SporkBitLegacyCryptoSunset) != 0
 		}
 		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 		if isDP && frontier.Height > 1 {
@@ -1094,13 +1142,14 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 		expectedChainID = pm.params.ChainIdentifier()
 	}
 
+	v1Ver, v2Ver := pm.configuredAccountBlockVersions()
 	var targets []*nom.AccountBlock
 	seenKeys := make(map[types.Hash]struct{}, min(len(blocks), maxParallelGossipPreverifyBlocks))
 	for _, blk := range blocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend || blk.Hash == types.ZeroHash {
 			continue
 		}
-		if blk.Version == 0 || blk.Height == 0 {
+		if blk.Height == 0 || (blk.Version != v1Ver && blk.Version != v2Ver) {
 			continue
 		}
 		if expectedChainID != 0 && blk.ChainIdentifier != expectedChainID {
@@ -1111,11 +1160,17 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 			continue
 		}
 		isEmbedded := types.IsEmbeddedAddress(blk.Address)
-		if blk.Version < 2 {
+		if blk.Version == v1Ver {
+			if isPostSunset || (!isEmbedded && blk.Address[0] == types.PQUserAddrByte) {
+				continue
+			}
 			if !isEmbedded && (len(blk.PublicKey) != 32 || len(blk.Signature) != 64) {
 				continue
 			}
 		} else {
+			if incHeight > 0 && !isPQ {
+				continue
+			}
 			if nom.ValidateAccountBlockWitnessCaps(blk) != nil {
 				continue
 			}
@@ -1146,7 +1201,6 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 			break
 		}
 	}
-	release()
 
 	if len(targets) < minParallelGossipPreverifyBlocks {
 		return nil
@@ -1167,6 +1221,12 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 	}
 	defer pm.releaseGossipPreverifySlots(acquired)
 	workers = acquired
+
+	var fv *storage.FrontierView
+	if incHeight > 0 {
+		fv = ms.FrontierView()
+	}
+	keyCache := pm.mp.ActiveKeyCache()
 
 	verdicts := make([]*verifier.PreverifiedBlock, len(targets))
 	tg, err := common.NewBoundedTaskGroup(ctx, workers)
@@ -1191,7 +1251,7 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 				if wctx.Err() != nil {
 					return
 				}
-				verdicts[i] = verifier.PreverifyAccountBlock(targets[i])
+				verdicts[i] = verifier.PreverifyAccountBlockWithView(targets[i], fv, incHeight, isPostSunset, keyCache)
 			}
 		}) {
 			wg.Done()
@@ -1217,6 +1277,132 @@ func (pm *ProtocolManager) preverifyGossipTxBatch(ctx context.Context, blocks []
 // read loop therefore keeps serving sync requests/replies (e.g. BlocksMsg for
 // the downloader) while a reorg is in flight. Filter verdicts, refusals and
 // drops never penalize the peer.
+var selManagerUpgradeHybridToPureMLDSA44 = [4]byte{0xe2, 0x04, 0x3a, 0x81}
+
+func isUpgradeHybridToPureMLDSA44UserSend(blk *nom.AccountBlock) bool {
+	if blk == nil || blk.BlockType != nom.BlockTypeUserSend || blk.ToAddress != types.AuthRegistryContract || len(blk.Data) < 4 {
+		return false
+	}
+	var sel [4]byte
+	copy(sel[:], blk.Data[:4])
+	return sel == selManagerUpgradeHybridToPureMLDSA44
+}
+
+// isStatelessInvalidV2InlineSigOnReject reports whether a block already
+// rejected with vmerr.ErrABSignatureInvalid by VerifyAccountBlockTransaction
+// failed due to a state-independent inline public-key/signature forgery rather
+// than a sunset spork-boundary 0x81 hybrid escape race, using the exact
+// sunsetAtVerify mode from the pinned verification attempt so neither post-
+// attempt rollbacks nor duplicate ML-DSA-44 verifications can occur.
+func (pm *ProtocolManager) isStatelessInvalidV2InlineSigOnReject(
+	blk *nom.AccountBlock,
+	v2Ver uint64,
+	sunsetAtVerify bool,
+	sunsetKnown bool,
+) bool {
+	if blk == nil || blk.Version != v2Ver || types.IsEmbeddedAddress(blk.Address) ||
+		len(blk.PublicKey) == 0 || len(blk.Signature) == 0 || blk.Hash == types.ZeroHash {
+		return false
+	}
+	// Only 0x81 UpgradeHybridToPureMLDSA44 has two distinct inclusion-height
+	// signature modes (full VerifyBound pre-sunset vs zeroed-Ed25519
+	// VerifyHybridMLDSAHalfBound post-sunset). For every other inline key/method,
+	// VerifyAccountBlockTransaction already proved !VerifyBound (or unparseable
+	// wire key/signature), because accounts with an active AuthRecord or cached
+	// [0x09] key reject non-empty inline PublicKey with ErrABPublicKeyMustBeCached.
+	if blk.PublicKey[0] != crypto.AlgHybridEdMLDSA44 || !isUpgradeHybridToPureMLDSA44UserSend(blk) {
+		return true
+	}
+	parsedKey, pErr := crypto.ParsePQPublicKey(blk.PublicKey)
+	if pErr != nil || parsedKey == nil {
+		return true
+	}
+	sigAlg, sErr := crypto.ValidateSignatureWire(blk.Signature)
+	if sErr != nil || sigAlg != crypto.AlgHybridEdMLDSA44 {
+		return true
+	}
+	allZeroEd := true
+	for _, b := range blk.Signature[1 : 1+crypto.Ed25519SigSize] {
+		if b != 0 {
+			allZeroEd = false
+			break
+		}
+	}
+	if allZeroEd {
+		// When the rejecting verification attempt already ran in post-sunset mode,
+		// VerifyAccountBlockTransaction already executed VerifyHybridMLDSAHalfBound
+		// and proved it invalid — return true without a second ML-DSA-44 call.
+		if sunsetKnown && sunsetAtVerify {
+			return true
+		}
+		// Pre-sunset VerifyBound short-circuited on the zeroed Ed25519 half before
+		// running ML-DSA-44; exempt iff the post-sunset ML-DSA-44 half is valid.
+		return !parsedKey.VerifyHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, blk.Hash[:], blk.Signature)
+	}
+	// When the rejecting verification attempt already ran in pre-sunset mode,
+	// VerifyAccountBlockTransaction already executed VerifyBound and proved it
+	// invalid — return true without a second verification.
+	if sunsetKnown && !sunsetAtVerify {
+		return true
+	}
+	// Post-sunset VerifyHybridMLDSAHalfBound rejected in O(1) on the non-zero
+	// Ed25519 slot before running any cryptographic verification; check
+	// VerifyBound once so a valid pre-sunset dual-signed upgrade racing sunset
+	// activation (even across a subsequent rollback) is exempted.
+	return !parsedKey.VerifyBound(crypto.DomainAccountBlockV2, blk.Hash[:], blk.Signature)
+}
+
+// isStatelessInvalidV2WitnessErr reports whether an AccountBlock admission
+// failure proves a state-independent cryptographic witness forgery on a
+// non-embedded configured Version == v2 AccountBlock (forged ComputeHash,
+// forged Equi-X solution, or unparseable/forged inline PQ public key +
+// signature). State- or spork-dependent rejections (ErrABVersionInvalid,
+// ErrStaleAuthGeneration, key-omitted [0x09]/AuthRegistry rotation races,
+// spork-boundary 0x81 hybrid signatures, or state-dependent PoP/PoKoS failures)
+// return false so peers are never penalized for race/version mismatches (L-3),
+// and direct, batched, and deferred admissions charge identical penalties
+// without repeating already-executed cryptographic verifications.
+func (pm *ProtocolManager) isStatelessInvalidV2WitnessErr(blk *nom.AccountBlock, pv *verifier.PreverifiedBlock, err error) bool {
+	return pm.isStatelessInvalidV2WitnessErrAt(blk, pv, err, false, false)
+}
+
+func (pm *ProtocolManager) isStatelessInvalidV2WitnessErrAt(
+	blk *nom.AccountBlock,
+	pv *verifier.PreverifiedBlock,
+	err error,
+	sunsetAtVerify bool,
+	sunsetKnown bool,
+) bool {
+	_, v2Ver := pm.configuredAccountBlockVersions()
+	if blk == nil || blk.Version != v2Ver || types.IsEmbeddedAddress(blk.Address) || err == nil {
+		return false
+	}
+	switch {
+	case errors.Is(err, vmerr.ErrABHashInvalid):
+		return blk.Hash != types.ZeroHash
+	case errors.Is(err, vmerr.ErrABPoWInvalid):
+		if blk.Difficulty == 0 || len(blk.EquiXSolution) != crypto.EquiXSolutionSize {
+			return false
+		}
+		maxDiff := common.AlphanetParams().Config().PostDPMaxDifficultyForAccountBlock
+		if pm != nil && pm.params != nil {
+			maxDiff = pm.params.Config().PostDPMaxDifficultyForAccountBlock
+		}
+		if blk.Difficulty <= maxDiff {
+			// VerifyAccountBlock Step 5 already failed CheckEquiXPoW.
+			return true
+		}
+		if pv != nil && (pv.ValidMask&verifier.PreverifyPoW) != 0 {
+			return !pv.PoWOK
+		}
+		return !pow.CheckEquiXPoW(blk)
+	case errors.Is(err, vmerr.ErrABSignatureInvalid):
+		return pm.isStatelessInvalidV2InlineSigOnReject(blk, v2Ver, sunsetAtVerify, sunsetKnown)
+	default:
+		return false
+	}
+}
+
 func (pm *ProtocolManager) chargePeerInvalidWitness(pp *ProtocolPeer) error {
 	if pp == nil || pp.budget == nil {
 		return nil
@@ -1251,6 +1437,7 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 		preverified = pm.preverifyGossipTxBatch(ctx, validBlocks)
 	}
 	var accepted []*nom.AccountBlock
+	var discReason error
 	for i, blk := range validBlocks {
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
 			continue
@@ -1265,19 +1452,26 @@ func (pm *ProtocolManager) handleTxMsg(ctx context.Context, pp *ProtocolPeer, bl
 		if preverified != nil {
 			pv = preverified[blk]
 		}
-		err := pm.admitGossipTxWithPreverified(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true}, pv)
+		sunsetAtVerify, sunsetKnown, err := pm.admitGossipTxDetailed(ctx, blk, chain.AdmissionWaitPolicy{NoWait: true}, pv)
 		if errors.Is(err, chain.ErrAccountPoolReorgInProgress) {
 			pm.deferTxs(pp, validBlocks[i:], wireBytes)
 			break
 		}
-		if err == nil {
-			accepted = append(accepted, blk)
+		if err != nil {
+			if pm.isStatelessInvalidV2WitnessErrAt(blk, pv, err, sunsetAtVerify, sunsetKnown) {
+				if discErr := pm.chargePeerInvalidWitness(pp); discErr != nil {
+					discReason = discErr
+					break
+				}
+			}
+			continue
 		}
+		accepted = append(accepted, blk)
 	}
 	if len(accepted) > 0 {
 		pm.BroadcastTxs(accepted)
 	}
-	return nil
+	return discReason
 }
 
 // deferTxs queues blocks (a TxMsg tail) for pp's deferred admission worker,
@@ -1327,19 +1521,28 @@ func (pm *ProtocolManager) runDeferredTxAdmissions(ctx context.Context, pp *Prot
 		case <-ctx.Done():
 			return
 		case batch := <-pp.deferredTxs:
-			pm.admitDeferredTxBatch(ctx, batch)
+			disc := pm.admitDeferredTxBatch(ctx, pp, batch)
 			pm.deferredTxBytes.Add(-batch.charge)
 			pp.deferredPending.Add(-1)
+			if disc != nil {
+				if r, ok := disc.(p2p.DiscReason); ok {
+					pp.Disconnect(r)
+				} else {
+					pp.Disconnect(p2p.DiscUselessPeer)
+				}
+				return
+			}
 		}
 	}
 }
 
-func (pm *ProtocolManager) admitDeferredTxBatch(ctx context.Context, batch deferredTxBatch) {
+func (pm *ProtocolManager) admitDeferredTxBatch(ctx context.Context, pp *ProtocolPeer, batch deferredTxBatch) error {
 	deadline := time.Now().Add(chain.MaxAdmissionReorgWait)
 	var accepted []*nom.AccountBlock
+	var discReason error
 	for _, blk := range batch.blocks {
 		if ctx.Err() != nil {
-			return
+			return nil
 		}
 		if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
 			continue
@@ -1350,13 +1553,22 @@ func (pm *ProtocolManager) admitDeferredTxBatch(ctx context.Context, batch defer
 		if remaining := time.Until(deadline); remaining > 0 {
 			policy = chain.AdmissionWaitPolicy{MaxWait: remaining}
 		}
-		if err := pm.admitGossipTx(ctx, blk, policy); err == nil {
-			accepted = append(accepted, blk)
+		sunsetAtVerify, sunsetKnown, err := pm.admitGossipTxDetailed(ctx, blk, policy, nil)
+		if err != nil {
+			if pm.isStatelessInvalidV2WitnessErrAt(blk, nil, err, sunsetAtVerify, sunsetKnown) {
+				if discErr := pm.chargePeerInvalidWitness(pp); discErr != nil {
+					discReason = discErr
+					break
+				}
+			}
+			continue
 		}
+		accepted = append(accepted, blk)
 	}
 	if len(accepted) > 0 {
 		pm.BroadcastTxs(accepted)
 	}
+	return discReason
 }
 
 // releaseDeferredTxs discards batches still queued for pp once both its read
@@ -1393,10 +1605,15 @@ func (pm *ProtocolManager) admitGossipTx(ctx context.Context, blk *nom.AccountBl
 }
 
 func (pm *ProtocolManager) admitGossipTxWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, pv *verifier.PreverifiedBlock) error {
+	_, _, err := pm.admitGossipTxDetailed(ctx, blk, policy, pv)
+	return err
+}
+
+func (pm *ProtocolManager) admitGossipTxDetailed(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, pv *verifier.PreverifiedBlock) (sunsetAtVerify bool, sunsetKnown bool, err error) {
 	if blk == nil || blk.BlockType == nom.BlockTypeContractSend {
-		return errGossipTxFiltered
+		return false, false, errGossipTxFiltered
 	}
-	return pm.admitAccountBlockWithPreverified(ctx, blk, policy, true, pv)
+	return pm.admitAccountBlockDetailed(ctx, blk, policy, true, pv)
 }
 
 // gossipTxFilteredAt reports whether filters 2-3 of admitGossipTx skip blk at
@@ -1435,13 +1652,27 @@ func (pm *ProtocolManager) admitAccountBlock(ctx context.Context, blk *nom.Accou
 }
 
 func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context, blk *nom.AccountBlock, policy chain.AdmissionWaitPolicy, gossip bool, pv *verifier.PreverifiedBlock) error {
+	_, _, err := pm.admitAccountBlockDetailed(ctx, blk, policy, gossip, pv)
+	return err
+}
+
+func (pm *ProtocolManager) admitAccountBlockDetailed(
+	ctx context.Context,
+	blk *nom.AccountBlock,
+	policy chain.AdmissionWaitPolicy,
+	gossip bool,
+	pv *verifier.PreverifiedBlock,
+) (lastSunsetAtVerify bool, lastSunsetKnown bool, err error) {
 	if blk == nil {
-		return ErrNilBlock
+		return false, false, ErrNilBlock
 	}
 	if pm.ap == nil || pm.sup == nil {
-		return fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
+		return false, false, fmt.Errorf("protocol: AccountPool and Supervisor required for tx admission")
 	}
 	runAttempt := func(admit chain.AdmitWithGraceFunc) error {
+		lastSunsetAtVerify = false
+		lastSunsetKnown = false
+
 		ms, release := pm.mp.GetFrontierMomentumStore()
 		if ms == nil {
 			return chain.ErrMomentumPoolClosed
@@ -1451,6 +1682,19 @@ func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context,
 		frontier, fErr := ms.FrontierHeader()
 		if fErr != nil {
 			frontier = nil
+		}
+		var frontierH uint64
+		if frontier != nil {
+			frontierH = frontier.Height
+		} else if hh, idErr := ms.Identifier(); idErr == nil {
+			frontierH = hh.Height
+		}
+		if frontierH == 0 {
+			lastSunsetAtVerify = false
+			lastSunsetKnown = true
+		} else if incMask, mErr := ms.SporkMaskAtHeight(frontierH+1, pm.params); mErr == nil {
+			lastSunsetAtVerify = (incMask & common.SporkBitLegacyCryptoSunset) != 0
+			lastSunsetKnown = true
 		}
 		if gossip {
 			if gossipTxFilteredAt(ms, frontier, blk) {
@@ -1498,7 +1742,7 @@ func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context,
 			}
 		}
 
-		vctx := verifier.NewPoolContext(pm.mp, pm.ap, pm.params)
+		vctx := verifier.NewStoreContext(ms, pm.mp, pm.ap, pm.params)
 		if pv != nil {
 			vctx = vctx.WithPreverified(pv)
 		}
@@ -1515,13 +1759,15 @@ func (pm *ProtocolManager) admitAccountBlockWithPreverified(ctx context.Context,
 		return admit(tx, isDP, pF, pW, grace)
 	}
 	if gossip {
-		return pm.ap.AdmitAccountBlockTransactionWithGrace(ctx, policy, runAttempt)
+		err = pm.ap.AdmitAccountBlockTransactionWithGrace(ctx, policy, runAttempt)
+		return lastSunsetAtVerify, lastSunsetKnown, err
 	}
-	return pm.ap.AdmitAccountBlockTransactionWith(ctx, policy, func(admit chain.AdmitFunc) error {
+	err = pm.ap.AdmitAccountBlockTransactionWith(ctx, policy, func(admit chain.AdmitFunc) error {
 		return runAttempt(func(tx *chain.AccountBlockTransaction, isDP bool, pF, pW uint64, _ chain.PriceGrace) error {
 			return admit(tx, isDP, pF, pW)
 		})
 	})
+	return lastSunsetAtVerify, lastSunsetKnown, err
 }
 
 // minUserBlockBasePlasma returns a strict, spork-independent lower bound on

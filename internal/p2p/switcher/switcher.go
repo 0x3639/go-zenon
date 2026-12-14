@@ -57,6 +57,10 @@ type Config struct {
 	NewLibp2p func() (p2p.Server, error)
 	// Optional notification invoked outside locks once live cutover succeeds.
 	OnSwapped func(active p2p.Server)
+
+	// onRetryBackoff is an internal test hook invoked immediately after a retry
+	// backoff timer is armed and before waiting on timer.C.
+	onRetryBackoff func()
 }
 
 // SwitcherServer implements p2p.Server with live Libp2pSpork cutover from
@@ -390,14 +394,23 @@ func (s *SwitcherServer) buildLibp2pServer(forcePQOnly bool) (p2p.Server, error)
 	if s.cfg.NewLibp2p != nil {
 		return s.cfg.NewLibp2p()
 	}
+	return s.buildDefaultLibp2pServer(forcePQOnly)
+}
+
+func (s *SwitcherServer) buildDefaultLibp2pServer(forcePQOnly bool) (p2p.Server, error) {
 	s.mu.RLock()
 	lpCfg := s.cfg.Libp2p
 	lpCfg.BootstrapPeers = append([]string(nil), s.cfg.Libp2p.BootstrapPeers...)
 	lpCfg.DialHints = append([]string(nil), s.cfg.Libp2p.DialHints...)
+	pqSeeders := append([]string(nil), s.cfg.PQSeeders...)
+	hasClassicalKey := s.cfg.Key != nil
 	s.mu.RUnlock()
 	if forcePQOnly {
 		lpCfg.UsePQIdentity = true
 		lpCfg.RequirePQSecurity = true
+	}
+	if (forcePQOnly || lpCfg.UsePQIdentity || !hasClassicalKey) && len(pqSeeders) > 0 {
+		lpCfg.BootstrapPeers = mergeUniqueStrings(lpCfg.BootstrapPeers, pqSeeders)
 	}
 	return libp2p.NewServer(lpCfg)
 }
@@ -576,12 +589,17 @@ func (s *SwitcherServer) swap(ctx context.Context, forcePQOnly bool) {
 	s.mu.Unlock()
 
 	// Only operator-configured Seeders become (origin-cap exempt) bootstrap peers.
-	var migratedSeeders, migratedHints []string
+	var (
+		migratedSeeders       []string
+		migratedLegacySeeders []string
+		migratedHints         []string
+	)
 	if forcePQOnly || s.cfg.Libp2p.UsePQIdentity || s.cfg.Key == nil {
 		migratedSeeders = append(migratedSeeders, pqSeedersSnap...)
 	}
 	if !forcePQOnly {
-		migratedSeeders = append(migratedSeeders, BuildCutoverBootstrapPeers(selfID, seedersSnap)...)
+		migratedLegacySeeders = BuildCutoverBootstrapPeers(selfID, seedersSnap)
+		migratedSeeders = append(migratedSeeders, migratedLegacySeeders...)
 	}
 	var oldBoundListen string
 	if oldSrv != nil {
@@ -614,7 +632,7 @@ func (s *SwitcherServer) swap(ctx context.Context, forcePQOnly bool) {
 	}
 	s.mu.Unlock()
 
-	s.startAndInstallLibp2pLocked(ctx, forcePQOnly)
+	s.startAndInstallLibp2pLocked(ctx, forcePQOnly, migratedLegacySeeders, migratedHints)
 }
 
 // swapToPQOnly stops a pre-Spork-14 hybrid Libp2pServer (which still accepted
@@ -679,11 +697,17 @@ func (s *SwitcherServer) swapToPQOnly(ctx context.Context) {
 	}
 	s.mu.Unlock()
 
-	s.startAndInstallLibp2pLocked(ctx, true)
+	s.startAndInstallLibp2pLocked(ctx, true, nil, nil)
 }
 
-func (s *SwitcherServer) startAndInstallLibp2pLocked(ctx context.Context, forcePQOnly bool) {
+func (s *SwitcherServer) startAndInstallLibp2pLocked(
+	ctx context.Context,
+	forcePQOnly bool,
+	classicalMigratedSeeders []string,
+	classicalMigratedHints []string,
+) {
 	backoff := s.cfg.SwapRetryBase
+	appliedPQPromotion := forcePQOnly
 	for {
 		if ctx.Err() != nil {
 			return
@@ -696,6 +720,36 @@ func (s *SwitcherServer) startAndInstallLibp2pLocked(ctx context.Context, forceP
 		}
 
 		purePQ := forcePQOnly || s.isSunsetSporkActive()
+		if purePQ && !appliedPQPromotion {
+			s.mu.Lock()
+			if s.stopped {
+				s.mu.Unlock()
+				return
+			}
+			if s.mode == ModeLegacy || (s.cfg.NewLibp2p == nil && s.cfg.Libp2p.PQKey == nil) {
+				if s.logger != nil {
+					s.logger.Error("p2p switcher: LegacyCryptoSunsetSpork activated during cutover backoff without PQ transport; shutting down",
+						"mode", s.mode, "hasPQKey", s.cfg.Libp2p.PQKey != nil)
+				}
+				s.active = nil
+				s.backend = ""
+				s.pqOnlyActive = true
+				s.mu.Unlock()
+				return
+			}
+			if len(classicalMigratedSeeders) > 0 {
+				s.cfg.Libp2p.BootstrapPeers = withoutStrings(s.cfg.Libp2p.BootstrapPeers, classicalMigratedSeeders)
+			}
+			if len(classicalMigratedHints) > 0 {
+				s.cfg.Libp2p.DialHints = withoutStrings(s.cfg.Libp2p.DialHints, classicalMigratedHints)
+			}
+			if len(s.cfg.PQSeeders) > 0 {
+				s.cfg.Libp2p.BootstrapPeers = mergeUniqueStrings(s.cfg.Libp2p.BootstrapPeers, s.cfg.PQSeeders)
+				s.cfg.Libp2p.DialHints = withoutStrings(s.cfg.Libp2p.DialHints, s.cfg.Libp2p.BootstrapPeers)
+			}
+			s.mu.Unlock()
+			appliedPQPromotion = true
+		}
 		newSrv, err := s.buildLibp2pServer(purePQ)
 		if err == nil {
 			err = newSrv.Start(ctx)
@@ -730,6 +784,9 @@ func (s *SwitcherServer) startAndInstallLibp2pLocked(ctx context.Context, forceP
 			s.logger.Warn("p2p switcher: libp2p start failed during cutover; retrying", "backoff", backoff, "err", err)
 		}
 		timer := time.NewTimer(backoff)
+		if s.cfg.onRetryBackoff != nil {
+			s.cfg.onRetryBackoff()
+		}
 		select {
 		case <-ctx.Done():
 			timer.Stop()

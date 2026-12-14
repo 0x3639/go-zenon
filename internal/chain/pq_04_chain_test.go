@@ -6,8 +6,11 @@ import (
 	"crypto/sha3"
 	"encoding/binary"
 	"errors"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/zenon-network/go-zenon/internal/chain/cache"
 	"github.com/zenon-network/go-zenon/internal/common"
@@ -1751,5 +1754,1037 @@ func TestStateTreeReconcileAndCommitVerifyCanonicalV3StateRoot(t *testing.T) {
 	}
 	if !bcSidecar.IsClosed() {
 		t.Fatal("bcSidecar remained open after rejected CommitCoalescedBatch")
+	}
+}
+
+func TestTier3_AccountPoolFullSnapshotRestoresAuthChangedAtPrunedThroughAndUnwindExpiry(t *testing.T) {
+	t.Parallel()
+
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	// Advance vs to height 5 so AddAccountBlockTransaction stamps verifiedAtHeight = 5.
+	for h := uint64(1); h <= 5; h++ {
+		p := storage.NewPatch()
+		p.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(types.HashHeight{Hash: types.Hash{byte(h)}, Height: h}))
+		if err := vs.Add(h, types.Hash{byte(h)}, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ap := NewAccountPool(vs)
+	var addrPre, addrSide, addrNew types.Address
+	addrPre[0], addrPre[19] = types.UserAddrByte, 0x01
+	addrSide[0], addrSide[19] = types.UserAddrByte, 0x02
+	addrNew[0], addrNew[19] = types.UserAddrByte, 0x03
+
+	makeTx := func(addr types.Address, seed byte) *AccountBlockTransaction {
+		blk := &nom.AccountBlock{
+			Version:         2,
+			ChainIdentifier: 1,
+			BlockType:       nom.BlockTypeUserSend,
+			Height:          1,
+			Address:         addr,
+			ToAddress:       types.PlasmaContract,
+			TokenStandard:   types.ZnnTokenStandard,
+			Signature:       append([]byte{crypto.AlgMLDSA44}, make([]byte, crypto.MLDSA44SigSize)...),
+		}
+		blk.Signature[1] = seed
+		blk.Hash = blk.ComputeHash()
+		p := storage.NewPatch()
+		p.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(blk.Identifier()))
+		return &AccountBlockTransaction{
+			Block:   blk,
+			Changes: p,
+		}
+	}
+
+	// Seed pre-fork authChangedAt[addrPre] = 5 and authPrunedThrough = 3, plus a surviving uncommitted entry at h=5.
+	ap.evictSupersededAuthChainsDeferred([]types.Address{addrPre}, 5)
+	ap.mu.Lock()
+	ap.authPrunedThrough = 3
+	ap.mu.Unlock()
+	if err := ap.AddAccountBlockTransaction(makeTx(addrPre, 0x11), false, 0, 0); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(addrPre@5): %v", err)
+	}
+
+	// Capture full reorg snapshot, simulate speculative side-chain rotations at height 9 + pruning watermark advance,
+	// then restore full snapshot (simulating failed side-chain reorg).
+	snap := ap.BeginReorgWindow()
+	ap.evictSupersededAuthChainsDeferred([]types.Address{addrPre, addrSide, addrNew}, 9)
+	ap.mu.Lock()
+	ap.authPrunedThrough = 8
+	ap.mu.Unlock()
+	ap.EndReorgWindow(snap)
+
+	ap.mu.RLock()
+	gotPre := ap.authChangedAt[addrPre]
+	_, hasSide := ap.authChangedAt[addrSide]
+	_, hasNew := ap.authChangedAt[addrNew]
+	gotPruned := ap.authPrunedThrough
+	ap.mu.RUnlock()
+	if gotPre != 5 || hasSide || hasNew || gotPruned != 3 {
+		t.Fatalf("post-restore auth state = (pre=%d, hasSide=%v, hasNew=%v, pruned=%d), want (5, false, false, 3)",
+			gotPre, hasSide, hasNew, gotPruned)
+	}
+
+	// Advance vs to height 6 (> restored 5 and > restored pruned 3, though < aborted 9): admission MUST succeed!
+	p6 := storage.NewPatch()
+	p6.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(types.HashHeight{Hash: types.Hash{6}, Height: 6}))
+	if err := vs.Add(6, types.Hash{6}, p6); err != nil {
+		t.Fatal(err)
+	}
+	if err := ap.AddAccountBlockTransaction(makeTx(addrNew, 0x22), false, 0, 0); err != nil {
+		t.Fatalf("post-restore AddAccountBlockTransaction(addrNew@6) failed with poisoned auth watermark: %v", err)
+	}
+
+	// Also verify restoring an initially empty authChangedAt clears side-chain entries completely.
+	apEmpty := NewAccountPool(vs)
+	emptySnap := apEmpty.BeginReorgWindow()
+	apEmpty.evictSupersededAuthChainsDeferred([]types.Address{addrSide}, 7)
+	apEmpty.EndReorgWindow(emptySnap)
+	apEmpty.mu.RLock()
+	emptyLen := len(apEmpty.authChangedAt)
+	apEmpty.mu.RUnlock()
+	if emptyLen != 0 {
+		t.Fatalf("restoring empty snapshot left %d authChangedAt entries", emptyLen)
+	}
+
+	// T3-10(a): UnwindAuthChangesTo clamping headSinceHeight MUST recompute earliestExpiryHeight immediately.
+	apUnwind := NewAccountPool(vs)
+	if err := apUnwind.AddAccountBlockTransaction(makeTx(addrSide, 0x33), false, 0, 0); err != nil {
+		t.Fatalf("AddAccountBlockTransaction(addrSide): %v", err)
+	}
+	apUnwind.mu.Lock()
+	if mgr := apUnwind.managers[addrSide]; mgr != nil {
+		mgr.headSinceHeight = 20
+	}
+	ttl := apUnwind.uncommittedUserTTL
+	apUnwind.recomputeEarliestExpiryLocked()
+	apUnwind.mu.Unlock()
+	if got := apUnwind.earliestExpiryHeight.Load(); got != 20+ttl {
+		t.Fatalf("pre-unwind earliestExpiryHeight = %d, want %d", got, 20+ttl)
+	}
+	apUnwind.UnwindAuthChangesTo(4)
+	if got := apUnwind.earliestExpiryHeight.Load(); got != 4+ttl {
+		t.Fatalf("post-unwind earliestExpiryHeight = %d, want %d", got, 4+ttl)
+	}
+
+	// T3-10(b): nil-nomStore AccountPool GetFrontierAccountStoreOverBase / GetAccountStoreOverBase
+	// with uncommitted v2 block witness MUST NOT wrap a typed-nil SidecarGetter.
+	apNilStore := NewAccountPool(nil)
+	txNil := makeTx(addrPre, 0x44)
+	if err := apNilStore.ForceAddAccountBlockTransaction(txNil); err != nil {
+		t.Fatalf("ForceAddAccountBlockTransaction: %v", err)
+	}
+	baseReader := &overlayKVReader{ov: storage.NewFlatOverlay(nil, nil, nil)}
+	asFront, relFront := apNilStore.GetFrontierAccountStoreOverBase(addrPre, baseReader, nil)
+	defer relFront()
+	if asFront == nil {
+		t.Fatal("GetFrontierAccountStoreOverBase returned nil store")
+	}
+	if _, ok, wErr := asFront.witnesses.GetWitnessSidecar(types.Hash{0xde, 0xad}, types.ZeroHash); wErr != nil || ok {
+		t.Fatalf("nil-view fallback WitnessReader panicked or failed: ok=%v err=%v", ok, wErr)
+	}
+	asExact, relExact, exactErr := apNilStore.GetAccountStoreOverBase(addrPre, txNil.Block.Identifier(), baseReader, nil)
+	if exactErr != nil || asExact == nil {
+		t.Fatalf("GetAccountStoreOverBase: as=%v err=%v", asExact, exactErr)
+	}
+	defer relExact()
+	if _, ok, wErr := asExact.witnesses.GetWitnessSidecar(types.Hash{0xbe, 0xef}, types.ZeroHash); wErr != nil || ok {
+		t.Fatalf("nil-view exact fallback WitnessReader failed: ok=%v err=%v", ok, wErr)
+	}
+}
+
+func TestTier3_AccountPoolSunsetEvictsOnlyPostSunsetInvalidUserBlocks(t *testing.T) {
+	t.Parallel()
+
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sporkIdx := NewSporkIndex(params)
+	cfg := params.Config()
+	patchSporks := storage.NewPatch()
+	putSpork := func(id [32]byte, name string, enfH uint64) {
+		raw, sErr := SporkRecord{ID: types.Hash(id), Name: name, Description: name, Activated: true, EnforcementHeight: enfH}.EncodeABI()
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		k := NomSporkKey(types.Hash(id))
+		patchSporks.Put(k[:], raw)
+	}
+	putSpork(cfg.StateRootSporkID, "sr", 2)
+	putSpork(cfg.PQAccountsSporkID, "pq", 3)
+	putSpork(cfg.LegacyCryptoSunsetSporkID, "sunset", 5)
+
+	advanceStoreAndIndex := func(h uint64) {
+		pStep := storage.NewPatch()
+		if h == 1 {
+			for _, e := range patchSporks.Entries() {
+				pStep.Put(e.Key, e.Value)
+			}
+		}
+		hh := types.HashHeight{Hash: types.Hash{byte(h)}, Height: h}
+		pStep.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(hh))
+		var eKey [9]byte
+		eKey[0] = PrefixEntryByHeight
+		binary.BigEndian.PutUint64(eKey[1:9], h)
+		m := &nom.Momentum{Version: 1, ChainIdentifier: 1, Height: h, Hash: hh.Hash}
+		mBytes, _ := m.SerializeProto()
+		pStep.Put(eKey[:], mBytes)
+		if err := vs.Add(h, hh.Hash, pStep); err != nil {
+			t.Fatal(err)
+		}
+		if err := sporkIdx.ApplyPatch(h, pStep); err != nil {
+			t.Fatalf("sporkIdx.ApplyPatch(%d): %v", h, err)
+		}
+	}
+	for h := uint64(1); h <= 3; h++ {
+		advanceStoreAndIndex(h)
+	}
+
+	ap := NewAccountPool(vs)
+	ap.attachMomentumHelpersWithRollbackSeq(sporkIdx, nil, nil)
+	mkAddr := func(tag byte) types.Address {
+		var a types.Address
+		a[0], a[19] = types.UserAddrByte, tag
+		return a
+	}
+	addrLegacyV1 := mkAddr(0x10)
+	addrMixedChain := mkAddr(0x11)
+	addrNonUpgrade81 := mkAddr(0x12)
+	addrPreSunsetUpgrade81 := mkAddr(0x13)
+	addrPostSunsetUpgrade81 := mkAddr(0x14)
+	addrLateV1 := mkAddr(0x15)
+
+	// Pre-sunset Spork-10 admission check at frontier H=3 (nextIncHeight=4 < sunset=5):
+	// legacy 0x00 v1 user admission MUST still succeed via AddAccountBlockTransaction!
+	v1PreSunset := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: types.HashHeight{Hash: types.Hash{3}, Height: 3},
+		Address:              addrLegacyV1,
+		ToAddress:            types.PlasmaContract,
+		PublicKey:            make([]byte, 32),
+		Signature:            make([]byte, 64),
+	}
+	v1PreSunset.Hash = v1PreSunset.ComputeHash()
+	pV1Pre := storage.NewPatch()
+	pV1Pre.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(v1PreSunset.Identifier()))
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{
+		Block:                  v1PreSunset,
+		Changes:                pV1Pre,
+		VerifiedFrontierHeight: 3,
+	}, false, 0, 0); err != nil {
+		t.Fatalf("pre-sunset Spork-10 legacy v1 user admission failed at H=3: %v", err)
+	}
+
+	forceInsert := func(blk *nom.AccountBlock) {
+		p := storage.NewPatch()
+		p.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(blk.Identifier()))
+		if err := ap.ForceAddAccountBlockTransaction(&AccountBlockTransaction{Block: blk, Changes: p}); err != nil {
+			t.Fatalf("ForceAddAccountBlockTransaction: %v", err)
+		}
+	}
+
+	// 1. Legacy v1 user block (already admitted above at H=3) + stale v1 embedded ContractReceive
+	//    at Spork #10 activation (committedHeight=2 -> next=3):
+	//    v1 embedded receive MUST be evicted, while unmigrated 0x00 v1 user block MUST survive!
+	v1Embedded := &nom.AccountBlock{
+		Version:         1,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeContractReceive,
+		Height:          1,
+		Address:         types.PlasmaContract,
+	}
+	v1Embedded.Hash = v1Embedded.ComputeHash()
+	forceInsert(v1Embedded)
+
+	_ = ap.evictStaleEmbeddedReceivesDeferred(2, sporkIdx)
+	if ap.HasUncommittedBlocks(types.PlasmaContract) {
+		t.Fatal("stale v1 embedded ContractReceive survived Spork #10 activation")
+	}
+	if !ap.HasUncommittedBlock(addrLegacyV1, v1PreSunset.Identifier()) {
+		t.Fatal("eligible legacy v1 user block was prematurely evicted at Spork #10 before sunset")
+	}
+
+	// 2. Populate mixed pure-PQ prefix + 0x00 suffix, non-upgrade 0x81, pre-sunset non-zero-Ed25519 0x81 upgrade,
+	//    and post-sunset zeroed-Ed25519 0x81 upgrade, then cross Spork #14 (committedHeight=4 -> next=5)!
+	purePrefix := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrMixedChain,
+		ToAddress:       types.PlasmaContract,
+		Signature:       append([]byte{crypto.AlgMLDSA44}, make([]byte, crypto.MLDSA44SigSize)...),
+	}
+	purePrefix.Hash = purePrefix.ComputeHash()
+	ed00Suffix := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          2,
+		PreviousHash:    purePrefix.Hash,
+		Address:         addrMixedChain,
+		ToAddress:       types.PlasmaContract,
+		Signature:       append([]byte{crypto.AlgEd25519}, make([]byte, crypto.Ed25519SigSize)...),
+	}
+	ed00Suffix.Hash = ed00Suffix.ComputeHash()
+	forceInsert(purePrefix)
+	forceInsert(ed00Suffix)
+
+	nonUpgrade81 := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrNonUpgrade81,
+		ToAddress:       types.PlasmaContract,
+		Signature:       append([]byte{crypto.AlgHybridEdMLDSA44}, make([]byte, crypto.Ed25519SigSize+crypto.MLDSA44SigSize)...),
+	}
+	nonUpgrade81.Hash = nonUpgrade81.ComputeHash()
+	forceInsert(nonUpgrade81)
+
+	upgradeSelectorData := []byte{0xe2, 0x04, 0x3a, 0x81, 0x00, 0x00, 0x00, 0x00}
+	preSunsetSig81 := append([]byte{crypto.AlgHybridEdMLDSA44}, make([]byte, crypto.Ed25519SigSize+crypto.MLDSA44SigSize)...)
+	preSunsetSig81[1] = 0x99 // non-zero Ed25519 slot (invalid post-sunset!)
+	preSunsetUpgrade := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPreSunsetUpgrade81,
+		ToAddress:       types.AuthRegistryContract,
+		Data:            upgradeSelectorData,
+		Signature:       preSunsetSig81,
+	}
+	preSunsetUpgrade.Hash = preSunsetUpgrade.ComputeHash()
+	forceInsert(preSunsetUpgrade)
+
+	postSunsetSig81 := append([]byte{crypto.AlgHybridEdMLDSA44}, make([]byte, crypto.Ed25519SigSize+crypto.MLDSA44SigSize)...)
+	postSunsetSig81[1+crypto.Ed25519SigSize] = 0x77 // zeroed Ed25519 slot, non-zero ML-DSA-44 half!
+	postSunsetUpgrade := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPostSunsetUpgrade81,
+		ToAddress:       types.AuthRegistryContract,
+		Data:            upgradeSelectorData,
+		Signature:       postSunsetSig81,
+	}
+	postSunsetUpgrade.Hash = postSunsetUpgrade.ComputeHash()
+	forceInsert(postSunsetUpgrade)
+
+	// Pure-PQ (ML-DSA-44) sends invoking sunset-disabled operations vs valid sunset exceptions:
+	//  - Bridge.WrapToken + descendant follow-up send: admitted at H=3 (for H_inc=4 < sunset=5),
+	//    evicted at H=4 (for H_inc=5 >= sunset=5), AND rejected on reinsertion after H=4!
+	//  - Swap.RetrieveAssets, Pillar.RegisterLegacy, Ptlc.Create(pointType=2), Bridge.Halt(non-admin):
+	//    evicted at H=4 and rejected on post-sunset admission!
+	//  - Bridge.Halt(admin) and Ptlc.Create(pointType=3 PQ lock): SURVIVE H=4 sunset eviction and ADMIT post-sunset!
+	addrPureWrap := mkAddr(0x20)
+	addrPureSwap := mkAddr(0x21)
+	addrPurePillarLeg := mkAddr(0x22)
+	addrPurePtlcClassic := mkAddr(0x23)
+	addrPurePtlcPQ := mkAddr(0x24)
+	addrPureHaltNonAdmin := mkAddr(0x25)
+	bridgeAdmin := types.Address(cfg.InitialBridgeAdministrator)
+
+	pureMLSig := func(seed byte) []byte {
+		s := append([]byte{crypto.AlgMLDSA44}, make([]byte, crypto.MLDSA44SigSize)...)
+		s[1] = seed
+		return s
+	}
+	wrapSend := &nom.AccountBlock{
+		Version:              2,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: types.HashHeight{Hash: types.Hash{3}, Height: 3},
+		Address:              addrPureWrap,
+		ToAddress:            types.BridgeContract,
+		Data:                 append(sunsetSelBridgeWrapToken[:], make([]byte, 32)...),
+		Signature:            pureMLSig(0x31),
+	}
+	wrapSend.Hash = wrapSend.ComputeHash()
+	pWrap := storage.NewPatch()
+	pWrap.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(wrapSend.Identifier()))
+	wrapTx := &AccountBlockTransaction{Block: wrapSend, Changes: pWrap, VerifiedFrontierHeight: 3}
+	if err := ap.AddAccountBlockTransaction(wrapTx, false, 0, 0); err != nil {
+		t.Fatalf("pre-sunset pure-PQ Bridge.WrapToken admission at H=3 failed: %v", err)
+	}
+	wrapChild := &nom.AccountBlock{
+		Version:              2,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               2,
+		PreviousHash:         wrapSend.Hash,
+		MomentumAcknowledged: types.HashHeight{Hash: types.Hash{3}, Height: 3},
+		Address:              addrPureWrap,
+		ToAddress:            types.PlasmaContract,
+		Signature:            pureMLSig(0x32),
+	}
+	wrapChild.Hash = wrapChild.ComputeHash()
+	forceInsert(wrapChild)
+
+	swapSend := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPureSwap,
+		ToAddress:       types.SwapContract,
+		Data:            append(sunsetSelSwapRetrieveAssets[:], make([]byte, 32)...),
+		Signature:       pureMLSig(0x33),
+	}
+	swapSend.Hash = swapSend.ComputeHash()
+	forceInsert(swapSend)
+
+	pillarLegSend := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPurePillarLeg,
+		ToAddress:       types.PillarContract,
+		Data:            append(sunsetSelPillarRegisterLegacy[:], make([]byte, 32)...),
+		Signature:       pureMLSig(0x34),
+	}
+	pillarLegSend.Hash = pillarLegSend.ComputeHash()
+	forceInsert(pillarLegSend)
+
+	ptlcClassicData, err := ptlcExtractABI().PackMethod("Create", int64(2000), uint8(2), make([]byte, 33), addrPurePtlcPQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptlcClassicSend := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPurePtlcClassic,
+		ToAddress:       types.PtlcContract,
+		Data:            ptlcClassicData,
+		Signature:       pureMLSig(0x35),
+	}
+	ptlcClassicSend.Hash = ptlcClassicSend.ComputeHash()
+	forceInsert(ptlcClassicSend)
+
+	ptlcPQData, err := ptlcExtractABI().PackMethod("Create", int64(2000), uint8(3), make([]byte, 32), addrPurePtlcPQ)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ptlcPQSend := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPurePtlcPQ,
+		ToAddress:       types.PtlcContract,
+		Data:            ptlcPQData,
+		Signature:       pureMLSig(0x36),
+	}
+	ptlcPQSend.Hash = ptlcPQSend.ComputeHash()
+	forceInsert(ptlcPQSend)
+
+	haltNonAdmin := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         addrPureHaltNonAdmin,
+		ToAddress:       types.BridgeContract,
+		Data:            append(sunsetSelBridgeHalt[:], make([]byte, 32)...),
+		Signature:       pureMLSig(0x37),
+	}
+	haltNonAdmin.Hash = haltNonAdmin.ComputeHash()
+	forceInsert(haltNonAdmin)
+
+	haltAdmin := &nom.AccountBlock{
+		Version:         2,
+		ChainIdentifier: 1,
+		BlockType:       nom.BlockTypeUserSend,
+		Height:          1,
+		Address:         bridgeAdmin,
+		ToAddress:       types.BridgeContract,
+		Data:            append(sunsetSelBridgeHalt[:], make([]byte, 32)...),
+		Signature:       pureMLSig(0x38),
+	}
+	haltAdmin.Hash = haltAdmin.ComputeHash()
+	forceInsert(haltAdmin)
+
+	advanceStoreAndIndex(4)
+	_ = ap.evictStaleEmbeddedReceivesDeferred(4, sporkIdx)
+	if ap.HasUncommittedBlocks(addrLegacyV1) {
+		t.Fatal("legacy v1 user block survived Spork #14 sunset")
+	}
+	if !ap.HasUncommittedBlock(addrMixedChain, purePrefix.Identifier()) {
+		t.Fatal("valid pure-PQ prefix on mixed account chain was erroneously evicted at sunset")
+	}
+	if ap.HasUncommittedBlock(addrMixedChain, ed00Suffix.Identifier()) {
+		t.Fatal("0x00 Ed25519 suffix on mixed account chain survived Spork #14 sunset")
+	}
+	if ap.HasUncommittedBlocks(addrNonUpgrade81) {
+		t.Fatal("non-upgrade 0x81 Hybrid user block survived Spork #14 sunset")
+	}
+	if ap.HasUncommittedBlocks(addrPreSunsetUpgrade81) {
+		t.Fatal("pre-sunset non-zero-Ed25519 0x81 UpgradeHybridToPureMLDSA44 block survived Spork #14 sunset")
+	}
+	if !ap.HasUncommittedBlock(addrPostSunsetUpgrade81, postSunsetUpgrade.Identifier()) {
+		t.Fatal("valid zeroed-Ed25519 post-sunset 0x81 UpgradeHybridToPureMLDSA44 block was erroneously evicted")
+	}
+	if ap.HasUncommittedBlocks(addrPureWrap) {
+		t.Fatal("pure-PQ Bridge.WrapToken head or descendant survived Spork #14 sunset eviction")
+	}
+	if ap.HasUncommittedBlocks(addrPureSwap) || ap.HasUncommittedBlocks(addrPurePillarLeg) ||
+		ap.HasUncommittedBlocks(addrPurePtlcClassic) || ap.HasUncommittedBlocks(addrPureHaltNonAdmin) {
+		t.Fatal("pure-PQ sunset-disabled Swap/Pillar.RegisterLegacy/classical-PTLC/non-admin-Halt block survived sunset eviction")
+	}
+	if !ap.HasUncommittedBlock(addrPurePtlcPQ, ptlcPQSend.Identifier()) {
+		t.Fatal("valid post-sunset PQ Ptlc.Create(pointType=3) exception was erroneously evicted")
+	}
+	if !ap.HasUncommittedBlock(bridgeAdmin, haltAdmin.Identifier()) {
+		t.Fatal("valid post-sunset Bridge.Halt by bridge administrator exception was erroneously evicted")
+	}
+
+	// Ordering 2: Re-inserting the original pre-sunset-verified pure-PQ Bridge.WrapToken AFTER H=4 committed
+	// (nextIncHeight=5 >= sunset=5) MUST be rejected with ErrStaleAuthGeneration!
+	if err := ap.AddAccountBlockTransaction(wrapTx, false, 0, 0); !errors.Is(err, ErrStaleAuthGeneration) {
+		t.Fatalf("post-sunset reinsertion of pure-PQ Bridge.WrapToken err = %v, want ErrStaleAuthGeneration", err)
+	}
+	if ap.HasUncommittedBlocks(addrPureWrap) {
+		t.Fatal("pure-PQ Bridge.WrapToken entered AccountPool on post-sunset reinsertion")
+	}
+
+	// Late admission across sunset: a v1 transaction verified at H=3 arriving AFTER H=4 committed
+	// (so nextIncHeight=5 has sunset active!) MUST be rejected under ap.mu with ErrStaleAuthGeneration!
+	lateV1 := &nom.AccountBlock{
+		Version:              1,
+		ChainIdentifier:      1,
+		BlockType:            nom.BlockTypeUserSend,
+		Height:               1,
+		MomentumAcknowledged: types.HashHeight{Hash: types.Hash{3}, Height: 3},
+		Address:              addrLateV1,
+		ToAddress:            types.PlasmaContract,
+		PublicKey:            make([]byte, 32),
+		Signature:            make([]byte, 64),
+	}
+	lateV1.Hash = lateV1.ComputeHash()
+	pLateV1 := storage.NewPatch()
+	pLateV1.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(lateV1.Identifier()))
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{
+		Block:                  lateV1,
+		Changes:                pLateV1,
+		VerifiedFrontierHeight: 3,
+	}, false, 0, 0); !errors.Is(err, ErrStaleAuthGeneration) {
+		t.Fatalf("late v1 admission after H=4 sunset commit err = %v, want ErrStaleAuthGeneration", err)
+	}
+	if ap.HasUncommittedBlocks(addrLateV1) {
+		t.Fatal("late v1 block entered AccountPool after sunset")
+	}
+
+	// Re-submitting the SAME Hash on addrPreSunsetUpgrade81 with zeroed Ed25519 slot now succeeds!
+	resignedPost := preSunsetUpgrade.Copy()
+	resignedPost.MomentumAcknowledged = types.HashHeight{Hash: types.Hash{4}, Height: 4}
+	resignedPost.Hash = resignedPost.ComputeHash()
+	clear(resignedPost.Signature[1 : 1+crypto.Ed25519SigSize])
+	resignedPost.Signature[1+crypto.Ed25519SigSize] = 0x55
+	pResigned := storage.NewPatch()
+	pResigned.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(resignedPost.Identifier()))
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: resignedPost, Changes: pResigned}, false, 0, 0); err != nil {
+		t.Fatalf("post-sunset zeroed-Ed25519 UpgradeHybridToPureMLDSA44 blocked after sunset eviction: %v", err)
+	}
+}
+
+func TestTier3_ExternalEd25519IndexFrontierPinAndConcurrentReorgRace(t *testing.T) {
+	t.Parallel()
+
+	pkA, _, _, _, _, _ := pq04MakeWirePubKeys(t, 0x41)
+	addrA := types.PubKeyToAddress(pkA[:])
+	pkB, _, _, _, _, _ := pq04MakeWirePubKeys(t, 0x42)
+	addrB := types.PubKeyToAddress(pkB[:])
+
+	m1Hash := types.Hash{0x01}
+	m2Hash := types.Hash{0x02}
+	tipA := types.Hash{0xa3}
+	tipB := types.Hash{0xb3}
+	frontierA := types.HashHeight{Hash: tipA, Height: 3}
+	frontierB := types.HashHeight{Hash: tipB, Height: 3}
+
+	idx := NewExternalEd25519RevealIndex()
+	if err := idx.ApplyMomentumView(1, m1Hash, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ApplyMomentumView(2, m2Hash, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.ApplyMomentumView(3, tipA, pkA[:], nil); err != nil {
+		t.Fatal(err)
+	}
+	// Applying a ZeroHash helper update at the same height MUST preserve tipA!
+	if err := idx.ApplyMomentum(3, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if gotTip := idx.Hash(); gotTip != tipA {
+		t.Fatalf("ApplyMomentum(3, ZeroHash) overwrote tipHash = %s, want %s", gotTip, tipA)
+	}
+
+	// Deterministic pre-contention positive match assertions (cannot pass vacuously!).
+	if batch, total, matched := idx.EntriesBatchAtOrBeforeForFrontier(frontierA, 3, 0, 256); !matched || total != 1 || len(batch) != 1 || batch[0].Address != addrA || batch[0].PubKey != pkA {
+		t.Fatalf("initial EntriesBatchAtOrBeforeForFrontier(frontierA) = (%v, %d, %v), want matched addrA", batch, total, matched)
+	}
+	if cloned, ok := idx.CloneForFrontier(frontierA); !ok || len(cloned.EntriesAtOrBefore(3)) != 1 || cloned.EntriesAtOrBefore(3)[0].Address != addrA {
+		t.Fatalf("initial CloneForFrontier(frontierA) failed: ok=%v", ok)
+	}
+	if _, _, matched := idx.EntriesBatchAtOrBeforeForFrontier(types.HashHeight{Hash: tipB, Height: 3}, 3, 0, 256); matched {
+		t.Fatal("EntriesBatchAtOrBeforeForFrontier matched wrong fork tipB while on tipA")
+	}
+
+	var (
+		writerWG, readerWG sync.WaitGroup
+		batchHitsA         atomic.Int64
+		cloneHitsA         atomic.Int64
+		missHitsA          atomic.Int64
+		batchHitsB         atomic.Int64
+		cloneHitsB         atomic.Int64
+		completedToggles   atomic.Int64
+		postForkBObserved  atomic.Bool
+		postForkAObserved  atomic.Bool
+		done               atomic.Bool
+	)
+	errCh := make(chan error, 8)
+	startWriterCh := make(chan struct{})
+	var startWriterOnce sync.Once
+	reportErr := func(msg string) {
+		done.Store(true)
+		startWriterOnce.Do(func() { close(startWriterCh) })
+		select {
+		case errCh <- errors.New(msg):
+		default:
+		}
+	}
+
+	for r := 0; r < 4; r++ {
+		readerWG.Add(1)
+		go func() {
+			defer readerWG.Done()
+			for n := 0; !done.Load(); n++ {
+				batch, total, matched := idx.EntriesBatchAtOrBeforeForFrontier(frontierA, 3, 0, 256)
+				if matched {
+					batchHitsA.Add(1)
+					if total != 1 || len(batch) != 1 || batch[0].Address != addrA || batch[0].PubKey != pkA {
+						reportErr("EntriesBatchAtOrBeforeForFrontier leaked forkB reveal into pinned forkA query")
+						return
+					}
+				} else {
+					missHitsA.Add(1)
+				}
+				cloned, ok := idx.CloneForFrontier(frontierA)
+				if ok {
+					cloneHitsA.Add(1)
+					cEntries := cloned.EntriesAtOrBefore(3)
+					if len(cEntries) != 1 || cEntries[0].Address != addrA || cEntries[0].PubKey != pkA {
+						reportErr("CloneForFrontier leaked forkB reveal into pinned forkA clone")
+						return
+					}
+				}
+
+				batchB, totalB, matchedB := idx.EntriesBatchAtOrBeforeForFrontier(frontierB, 3, 0, 256)
+				if matchedB {
+					batchHitsB.Add(1)
+					if totalB != 1 || len(batchB) != 1 || batchB[0].Address != addrB || batchB[0].PubKey != pkB {
+						reportErr("EntriesBatchAtOrBeforeForFrontier leaked forkA reveal into pinned forkB query")
+						return
+					}
+				}
+				clonedB, okB := idx.CloneForFrontier(frontierB)
+				if okB {
+					cloneHitsB.Add(1)
+					cEntriesB := clonedB.EntriesAtOrBefore(3)
+					if len(cEntriesB) != 1 || cEntriesB[0].Address != addrB || cEntriesB[0].PubKey != pkB {
+						reportErr("CloneForFrontier leaked forkA reveal into pinned forkB clone")
+						return
+					}
+				}
+
+				if batchHitsA.Load() > 0 && cloneHitsA.Load() > 0 {
+					startWriterOnce.Do(func() { close(startWriterCh) })
+				}
+				if n%16 == 0 {
+					runtime.Gosched()
+				}
+			}
+		}()
+	}
+
+	// Barrier 1: readers actively observed initial forkA before writer starts.
+	<-startWriterCh
+	writerWG.Add(1)
+	go func() {
+		defer writerWG.Done()
+		defer done.Store(true)
+		deadline := time.Now().Add(5 * time.Second)
+
+		// Barrier 2 (toggle 0 -> forkB): hold forkB until readers explicitly observe BOTH
+		// positive forkB matches (batchHitsB > 0 && cloneHitsB > 0) AND forkA misses, THEN
+		// capture non-zero forkA hit baselines!
+		idx.RollbackToHash(2, m2Hash)
+		_ = idx.ApplyMomentumView(3, tipB, pkB[:], nil)
+		completedToggles.Add(1)
+		for (batchHitsB.Load() == 0 || cloneHitsB.Load() == 0 || missHitsA.Load() == 0) && !done.Load() && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		if batchHitsB.Load() > 0 && cloneHitsB.Load() > 0 && missHitsA.Load() > 0 {
+			postForkBObserved.Store(true)
+		}
+		baseBatchA := batchHitsA.Load()
+		baseCloneA := cloneHitsA.Load()
+
+		// Barrier 3 (toggle 1 -> forkA): hold forkA until readers observe fresh forkA hits
+		// strictly exceeding the post-forkB baselines (baseBatchA > 0, baseCloneA > 0)!
+		idx.RollbackToHash(2, m2Hash)
+		_ = idx.ApplyMomentumView(3, tipA, pkA[:], nil)
+		completedToggles.Add(1)
+		for (batchHitsA.Load() <= baseBatchA || cloneHitsA.Load() <= baseCloneA) && !done.Load() && time.Now().Before(deadline) {
+			runtime.Gosched()
+		}
+		if baseBatchA > 0 && baseCloneA > 0 && batchHitsA.Load() > baseBatchA && cloneHitsA.Load() > baseCloneA {
+			postForkAObserved.Store(true)
+		}
+
+		// Run 200 additional unthrottled concurrent fork toggles under full -race contention.
+		for i := 0; i < 200 && !done.Load() && time.Now().Before(deadline); i++ {
+			idx.RollbackToHash(2, m2Hash)
+			if i%2 == 0 {
+				_ = idx.ApplyMomentumView(3, tipB, pkB[:], nil)
+			} else {
+				_ = idx.ApplyMomentumView(3, tipA, pkA[:], nil)
+			}
+			completedToggles.Add(1)
+			runtime.Gosched()
+		}
+	}()
+
+	writerWG.Wait()
+	readerWG.Wait()
+	select {
+	case rErr := <-errCh:
+		t.Fatal(rErr)
+	default:
+	}
+	if !postForkBObserved.Load() || !postForkAObserved.Load() || completedToggles.Load() < 202 {
+		t.Fatalf("incomplete concurrent fork barriers: postForkB=%v postForkA=%v toggles=%d (hitsA=%d/%d missesA=%d hitsB=%d/%d)",
+			postForkBObserved.Load(), postForkAObserved.Load(), completedToggles.Load(),
+			batchHitsA.Load(), cloneHitsA.Load(), missHitsA.Load(), batchHitsB.Load(), cloneHitsB.Load())
+	}
+}
+
+func TestTier3_CoalescedPreCommitStateRootCheck_OffCurveLegacyPK_AndCustomSporkMask(t *testing.T) {
+	t.Parallel()
+
+	// 1. T3-09(b): Off-curve and small-order 32-byte keys MUST be rejected by SetLegacyEd25519PK and GetLegacyEd25519PK.
+	var userAddr types.Address
+	userAddr[0], userAddr[19] = types.UserAddrByte, 0x55
+	ov := storage.NewFlatOverlay(nil, nil, nil)
+	as := NewAccountStoreOverlay(userAddr, ov)
+
+	// Small-order identity point (y = 1, sign = 0 -> [1, 0, ..., 0]) and non-canonical y = 2^255-1 (all 0xff with MSB cleared).
+	var smallOrder [32]byte
+	smallOrder[0] = 1
+	var nonCanonical [32]byte
+	for i := range nonCanonical {
+		nonCanonical[i] = 0xff
+	}
+	nonCanonical[31] = 0x7f // 2^255 - 1 > p = 2^255 - 19!
+
+	for name, badPK := range map[string][32]byte{
+		"small_order_identity": smallOrder,
+		"non_canonical_ge_p":   nonCanonical,
+	} {
+		if err := as.SetLegacyEd25519PK(badPK[:]); !errors.Is(err, crypto.ErrInvalidWirePublicKey) {
+			t.Fatalf("SetLegacyEd25519PK(%s) = %v, want ErrInvalidWirePublicKey", name, err)
+		}
+		rawOv := storage.NewFlatOverlay(nil, nil, nil)
+		rawOv.Put([]byte{KeyAccountLegacyEd25519PK}, badPK[:])
+		roAS := NewAccountStoreOverlay(userAddr, rawOv)
+		if _, ok, err := roAS.GetLegacyEd25519PK(); !errors.Is(err, ErrCorruptEncoding) || ok {
+			t.Fatalf("GetLegacyEd25519PK(%s) = (ok=%v, err=%v), want (false, ErrCorruptEncoding)", name, ok, err)
+		}
+	}
+
+	// 2. T3-09(a) & T3-12: Custom StateRootSporkID + PQAccountsSporkID parity across MomentumStore & SporkIndex,
+	//    AND pre-bc.Commit() StagedSMT.NextRoot() validation in CommitCoalescedBatch!
+	customSR := [32]byte{0xca, 0xfe, 31: 0x09}
+	customPQ := [32]byte{0xca, 0xfe, 31: 0x0a}
+	customParams, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+		c.StateRootSporkID = customSR
+		c.Phase1ASporks[0].ID = customSR
+		c.PQAccountsSporkID = customPQ
+		c.Phase1ASporks[1].ID = customPQ
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	nomEng := storage.NewMemEngine()
+	defer nomEng.Close()
+	vs, err := storage.NewVersionedStore(nomEng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vs.Close()
+	smtEng := storage.NewMemEngine()
+	defer smtEng.Close()
+	tree, err := smt.OpenTree(smtEng, smt.TreeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sporkIdx := NewSporkIndex(customParams)
+
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   vs,
+		StateTree:  tree,
+		SporkIndex: sporkIdx,
+		Params:     customParams,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mp.Close()
+
+	genPatch := storage.NewPatch()
+	for _, item := range []struct {
+		id   types.Hash
+		name string
+		enfH uint64
+	}{
+		{types.Hash(customSR), "custom-sr", 2},
+		{types.Hash(customPQ), "custom-pq", 3},
+	} {
+		raw, sErr := SporkRecord{ID: item.id, Name: item.name, Description: item.name, Activated: true, EnforcementHeight: item.enfH}.EncodeABI()
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		k := NomSporkKey(item.id)
+		genPatch.Put(k[:], raw)
+	}
+	m1 := &nom.Momentum{Version: 1, ChainIdentifier: 1, Height: 1, TimestampUnix: 1_700_000_000, ChangesHash: genPatch.PatchHash()}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  genPatch,
+	}); err != nil {
+		t.Fatalf("commit M1: %v", err)
+	}
+
+	// Commit valid M2 (activates customSR -> StateRoot initialized!).
+	p2 := storage.NewPatch()
+	v1View := vs.AcquireView()
+	ephemRoot2, err := smt.ComputeEphemeralStateRoot(v1View, p2)
+	v1View.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_010,
+		ChangesHash:     p2.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       ephemRoot2,
+	}
+	m2.Hash = m2.ComputeHash()
+	if err := mp.AddMomentumTransaction(&MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  p2,
+	}); err != nil {
+		t.Fatalf("commit M2: %v", err)
+	}
+
+	ms2, rel2 := mp.GetFrontierMomentumStore()
+	mask2, maskErr := ms2.SporkMaskErr()
+	maskAt3, maskAt3Err := ms2.SporkMaskAtHeight(3, customParams)
+	rel2()
+	if maskErr != nil || mask2 != sporkIdx.SporkMaskAt(2) || (mask2&common.SporkBitStateRoot) == 0 {
+		t.Fatalf("custom SporkMaskErr at H=2 = (%#x, %v), want %#x with SporkBitStateRoot", mask2, maskErr, sporkIdx.SporkMaskAt(2))
+	}
+	if maskAt3Err != nil || maskAt3 != sporkIdx.SporkMaskAt(3) || (maskAt3&(common.SporkBitStateRoot|common.SporkBitPQAccounts)) != (common.SporkBitStateRoot|common.SporkBitPQAccounts) {
+		t.Fatalf("custom SporkMaskAtHeight(3) = (%#x, %v), want %#x", maskAt3, maskAt3Err, sporkIdx.SporkMaskAt(3))
+	}
+
+	// T3-09(a): Stage M3 in BatchCommitter with a valid StagedSMT for p3, while m3Bad claims a DIFFERENT StateRoot!
+	// CommitCoalescedBatch MUST reject BEFORE bc.Commit() (leaving mp at H=2 and NOT poisoning canonical state!).
+	p3 := storage.NewPatch()
+	staged3, realRoot3, err := mp.StateTree().StageNomPatch(p3)
+	if err != nil {
+		t.Fatalf("StageNomPatch(3): %v", err)
+	}
+	wrongRoot := realRoot3
+	wrongRoot[0] ^= 0xff
+	m3Bad := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m2.Hash,
+		Height:          3,
+		TimestampUnix:   1_700_000_020,
+		ChangesHash:     p3.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       wrongRoot,
+	}
+	m3Bad.Hash = m3Bad.ComputeHash()
+	full3Bad := p3.Clone()
+	full3Bad.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(m3Bad.Identifier()))
+	bcBad, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bcBad.StageOwned(3, m3Bad.Hash, full3Bad); err != nil {
+		bcBad.Abort()
+		t.Fatal(err)
+	}
+	_, badCommitErr := mp.CommitCoalescedBatch(bcBad, []CoalescedMomentumItem{{
+		Detailed:  &nom.DetailedMomentum{Momentum: m3Bad},
+		FullPatch: full3Bad,
+		StagedSMT: staged3,
+	}})
+	if badCommitErr == nil || errors.Is(badCommitErr, ErrCanonicalStateUncertain) {
+		t.Fatalf("CommitCoalescedBatch(mismatched StagedSMT.NextRoot) = %v, want clean pre-commit mismatch error (NOT ErrCanonicalStateUncertain)", badCommitErr)
+	}
+	if !bcBad.IsClosed() || mp.Height() != 2 || mp.Hash() != m2.Hash {
+		t.Fatalf("post-rejected CommitCoalescedBatch state = (closed=%v, h=%d, hash=%s), want (true, 2, %s)",
+			bcBad.IsClosed(), mp.Height(), mp.Hash(), m2.Hash)
+	}
+
+	// Mixed batch regression (valid UNSTAGED H=3 with StagedSMT == nil followed by applicable STAGED H=4
+	// with mismatched StateRoot): MUST reject BEFORE bc.Commit() (coalescedHookCommitted NEVER fires,
+	// ErrCanonicalStateUncertain is NOT returned, and mp remains at H=2)!
+	p3Valid := storage.NewPatch()
+	b777 := common.FromUint64(777).ToBytes32()
+	p3Valid.Put(append([]byte{PrefixMomentumZnnBalance}, userAddr[:]...), b777[:])
+	sessCheck := mp.StateTree().NewStagingSession()
+	v2View := vs.AcquireView()
+	staged3Valid, realRoot3Valid, err := sessCheck.StageTransition(true, ephemRoot2, v2View, p3Valid)
+	v2View.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCheck.RecordStaged(staged3Valid)
+	m3Valid := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m2.Hash,
+		Height:          3,
+		TimestampUnix:   1_700_000_020,
+		ChangesHash:     p3Valid.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       realRoot3Valid,
+	}
+	m3Valid.Hash = m3Valid.ComputeHash()
+	full3Valid := p3Valid.Clone()
+	full3Valid.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(m3Valid.Identifier()))
+
+	p4Mix := storage.NewPatch()
+	v2ForOv := vs.AcquireView()
+	ovAfter3 := storage.NewFlatOverlay(v2ForOv, nil, nil)
+	applyPatchToOverlay(ovAfter3, full3Valid)
+	staged4Mix, realRoot4Mix, err := sessCheck.StageTransition(true, realRoot3Valid, &overlayKVReader{ov: ovAfter3}, p4Mix)
+	v2ForOv.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrongRoot4 := realRoot4Mix
+	wrongRoot4[0] ^= 0xaa
+	m4BadMix := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: 1,
+		PreviousHash:    m3Valid.Hash,
+		Height:          4,
+		TimestampUnix:   1_700_000_030,
+		ChangesHash:     p4Mix.PatchHash(),
+		NextFusionPrice: 1,
+		NextWorkPrice:   1,
+		StateRoot:       wrongRoot4,
+	}
+	m4BadMix.Hash = m4BadMix.ComputeHash()
+	full4BadMix := p4Mix.Clone()
+	full4BadMix.Put([]byte{KeyFrontierIdentifier}, nom.SerializeHashHeightProto(m4BadMix.Identifier()))
+
+	bcMix, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bcMix.StageOwned(3, m3Valid.Hash, full3Valid.Clone()); err != nil {
+		bcMix.Abort()
+		t.Fatal(err)
+	}
+	if err := bcMix.StageOwned(4, m4BadMix.Hash, full4BadMix); err != nil {
+		bcMix.Abort()
+		t.Fatal(err)
+	}
+	committedFired := false
+	mp.coalescedHook = func(pt coalescedHookPoint) {
+		if pt == coalescedHookCommitted {
+			committedFired = true
+		}
+	}
+	_, mixErr := mp.CommitCoalescedBatch(bcMix, []CoalescedMomentumItem{
+		{
+			Detailed:  &nom.DetailedMomentum{Momentum: m3Valid},
+			FullPatch: full3Valid,
+			StagedSMT: nil, // unstaged gap!
+		},
+		{
+			Detailed:  &nom.DetailedMomentum{Momentum: m4BadMix},
+			FullPatch: full4BadMix,
+			StagedSMT: staged4Mix, // applicable to H=3's restaged root, but m4BadMix.StateRoot is wrong!
+		},
+	})
+	mp.coalescedHook = nil
+	if committedFired {
+		t.Fatal("coalescedHookCommitted fired despite mismatched StateRoot after unstaged gap item")
+	}
+	if mixErr == nil || errors.Is(mixErr, ErrCanonicalStateUncertain) {
+		t.Fatalf("CommitCoalescedBatch(mixed unstaged H=3 + bad staged H=4) = %v, want clean precommit error", mixErr)
+	}
+	if !bcMix.IsClosed() || mp.Height() != 2 || mp.Hash() != m2.Hash {
+		t.Fatalf("post-mixed-reject state = (closed=%v, h=%d, hash=%s), want (true, 2, %s)",
+			bcMix.IsClosed(), mp.Height(), mp.Hash(), m2.Hash)
+	}
+
+	// Verify Pop() back to H=1 preserves custom maskIDs in SporkIndex & MomentumStore!
+	if err := mp.Pop(); err != nil {
+		t.Fatalf("mp.Pop(): %v", err)
+	}
+	ms1, rel1 := mp.GetFrontierMomentumStore()
+	maskAt2AfterPop, m2PopErr := ms1.SporkMaskAtHeight(2, customParams)
+	rel1()
+	if m2PopErr != nil || (maskAt2AfterPop&common.SporkBitStateRoot) == 0 || maskAt2AfterPop != sporkIdx.SporkMaskAt(2) {
+		t.Fatalf("post-Pop custom SporkMaskAtHeight(2) = (%#x, %v), idx=%#x", maskAt2AfterPop, m2PopErr, sporkIdx.SporkMaskAt(2))
 	}
 }

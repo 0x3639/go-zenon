@@ -20,6 +20,7 @@ import (
 	"github.com/zenon-network/go-zenon/internal/p2p"
 	"github.com/zenon-network/go-zenon/internal/p2p/legacy"
 	"github.com/zenon-network/go-zenon/internal/p2p/libp2p"
+	"github.com/zenon-network/go-zenon/internal/p2p/libp2p/tlspq"
 	"github.com/zenon-network/go-zenon/internal/types"
 )
 
@@ -994,5 +995,133 @@ func TestSwitcherCutoverReachesMovedSeederViaLiveHint(t *testing.T) {
 	}
 	if msg := firstInboundEthFrame(ctx, t, keyMoved, *swAI); msg.Code != p2p.HandshakeMsgCode {
 		t.Fatalf("moved Seeder first frame code = 0x%x, want ProtoHandshake (bootstrap exemption)", msg.Code)
+	}
+}
+
+func TestTier3_SwitcherSunsetDuringRetryBackoffPromotesPQSeedersAndDropsClassicalHints(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	keySw := mustKey(t)
+	pqSw, err := p2p.GeneratePQPrivateKey()
+	if err != nil {
+		t.Fatalf("GeneratePQPrivateKey: %v", err)
+	}
+	t.Cleanup(pqSw.Zeroize)
+
+	keyClassicSeeder := mustKey(t)
+	keyMigratedPeer := mustKey(t)
+	pqSeederKey, err := p2p.GeneratePQPrivateKey()
+	if err != nil {
+		t.Fatalf("GeneratePQPrivateKey(seeder): %v", err)
+	}
+	t.Cleanup(pqSeederKey.Zeroize)
+	pqSeederPID, err := tlspq.PeerIDFromPQNodeID(pqSeederKey.NodeID())
+	if err != nil {
+		t.Fatalf("PeerIDFromPQNodeID: %v", err)
+	}
+	pqSeederAddr := fmt.Sprintf("/ip4/127.0.0.1/tcp/%s/p2p/%s", mustPort(t, freeLoopbackAddr(t)), pqSeederPID)
+	classicSeederEnode := fmt.Sprintf("enode://%s@%s", keyClassicSeeder.NodeID().Hex(), freeLoopbackAddr(t))
+
+	var (
+		libp2pSporkActive atomic.Bool
+		sunsetSporkActive atomic.Bool
+		buildAttempts     atomic.Int32
+		flippedInBackoff  atomic.Bool
+		sw                *SwitcherServer
+	)
+	swappedCh := make(chan p2p.Server, 1)
+
+	sw, err = NewServer(Config{
+		Key:       keySw,
+		PQKey:     pqSw,
+		Backend:   ModeAuto,
+		PQSeeders: []string{pqSeederAddr},
+		Legacy: legacy.ServerConfig{
+			ListenAddr:  "127.0.0.1:0",
+			Protocols:   []p2p.Protocol{holdingEthProtocol()},
+			Seeders:     []string{classicSeederEnode},
+			NoDiscovery: true,
+		},
+		Libp2p: libp2p.ServerConfig{
+			Key:        keySw,
+			PQKey:      pqSw,
+			Name:       "sw-t3",
+			ListenAddr: "127.0.0.1:0",
+			Protocols:  []p2p.Protocol{holdingEthProtocol()},
+			DisableDHT: true,
+		},
+		IsSporkActive: func(id types.SporkId) bool {
+			switch id {
+			case types.Libp2pSpork:
+				return libp2pSporkActive.Load()
+			case types.LegacyCryptoSunsetSpork:
+				return sunsetSporkActive.Load()
+			default:
+				return false
+			}
+		},
+		PollInterval:  15 * time.Millisecond,
+		SwapRetryBase: 25 * time.Millisecond,
+		SwapRetryMax:  50 * time.Millisecond,
+		NewLibp2p: func() (p2p.Server, error) {
+			if buildAttempts.Add(1) == 1 {
+				// Return the first-attempt failure while sunsetSporkActive is STILL false
+				// so startAndInstallLibp2pLocked arms its retry backoff timer!
+				return nil, errors.New("forced first-attempt libp2p start failure")
+			}
+			return sw.buildDefaultLibp2pServer(sunsetSporkActive.Load())
+		},
+		OnSwapped: func(active p2p.Server) {
+			swappedCh <- active
+		},
+		onRetryBackoff: func() {
+			if buildAttempts.Load() == 1 && !sunsetSporkActive.Load() {
+				sunsetSporkActive.Store(true)
+				flippedInBackoff.Store(true)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := sw.Start(ctx); err != nil {
+		t.Fatalf("sw.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = sw.Stop() })
+
+	// Connect a legacy peer before cutover so BuildCutoverDialHints captures a classical migrated peer hint.
+	swEnode := fmt.Sprintf("enode://%s@%s", keySw.NodeID().Hex(), sw.ListenAddr())
+	legPeer := startLegacyPeer(ctx, t, keyMigratedPeer, swEnode)
+	waitUntil(t, "legacy peer connected before cutover", func() bool { return sw.PeerCount() == 1 })
+	t.Cleanup(func() { _ = legPeer.Stop() })
+
+	// Trigger Libp2pSpork cutover: onRetryBackoff activates LegacyCryptoSunsetSpork
+	// deterministically AFTER time.NewTimer(backoff) is armed and BEFORE timer.C fires.
+	libp2pSporkActive.Store(true)
+
+	select {
+	case <-swappedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for retry-backoff sunset cutover")
+	}
+
+	if !flippedInBackoff.Load() {
+		t.Fatal("sunsetSporkActive was not flipped inside armed retry backoff window")
+	}
+
+	if got := buildAttempts.Load(); got != 2 {
+		t.Fatalf("buildAttempts = %d, want 2 (deterministic retry backoff check)", got)
+	}
+	if sw.ActiveBackend() != ModeLibp2p {
+		t.Fatalf("ActiveBackend = %q, want %q", sw.ActiveBackend(), ModeLibp2p)
+	}
+	boot := sw.BootstrapPeers()
+	if len(boot) != 1 || boot[0] != pqSeederAddr {
+		t.Fatalf("post-sunset BootstrapPeers = %v, want ONLY PQSeeder [%s] (classical seeder must be dropped!)", boot, pqSeederAddr)
+	}
+	if hints := sw.DialHints(); len(hints) != 0 {
+		t.Fatalf("post-sunset DialHints = %v, want empty (classical migrated dial hints must be cleared!)", hints)
 	}
 }

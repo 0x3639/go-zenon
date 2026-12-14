@@ -984,36 +984,37 @@ func resolveHistoricalExternalRevealsWindowForStep0(
 	}
 	idx := parentStore.ExternalRevealIndex()
 	if idx != nil {
-		idxHH := idx.Identifier()
-		if idxHH == parentHH {
-			w, tot := idx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+		if w, tot, ok := idx.EntriesBatchAtOrBeforeForFrontier(parentHH, anchorHeight, startOffset, maxBatch); ok {
 			return w, tot, nil
 		}
-		if idxHH.Height >= anchorHeight && idxHH.Height <= parentHH.Height {
+		idxHH := idx.Identifier()
+		if idxHH.Hash != types.ZeroHash && idxHH.Height >= anchorHeight && idxHH.Height <= parentHH.Height {
 			if canon, err := parentStore.IsCanonical(idxHH); err == nil && canon {
-				w, tot := idx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
-				return w, tot, nil
+				if w, tot, ok := idx.EntriesBatchAtOrBeforeForFrontier(idxHH, anchorHeight, startOffset, maxBatch); ok {
+					return w, tot, nil
+				}
 			}
 		}
-		if idxHH.Height > 0 && idxHH.Height < anchorHeight {
+		if idxHH.Hash != types.ZeroHash && idxHH.Height > 0 && idxHH.Height < anchorHeight {
 			if canon, err := parentStore.IsCanonical(idxHH); err == nil && canon {
-				workIdx := idx.Clone()
-				parentReader := parentStore.KVReader()
-				okDelta := true
-				for h := idxHH.Height + 1; h <= anchorHeight; h++ {
-					mh, hErr := parentStore.HeaderByHeight(h)
-					if hErr != nil || mh == nil {
-						okDelta = false
-						break
+				if workIdx, ok := idx.CloneForFrontier(idxHH); ok {
+					parentReader := parentStore.KVReader()
+					okDelta := true
+					for h := idxHH.Height + 1; h <= anchorHeight; h++ {
+						mh, hErr := parentStore.HeaderByHeight(h)
+						if hErr != nil || mh == nil {
+							okDelta = false
+							break
+						}
+						if aErr := workIdx.ApplyMomentumView(mh.Height, mh.Hash, mh.PublicKey, parentReader); aErr != nil {
+							okDelta = false
+							break
+						}
 					}
-					if aErr := workIdx.ApplyMomentumView(mh.Height, mh.Hash, mh.PublicKey, parentReader); aErr != nil {
-						okDelta = false
-						break
+					if okDelta {
+						w, tot := workIdx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
+						return w, tot, nil
 					}
-				}
-				if okDelta {
-					w, tot := workIdx.EntriesBatchAtOrBefore(anchorHeight, startOffset, maxBatch)
-					return w, tot, nil
 				}
 			}
 		}
