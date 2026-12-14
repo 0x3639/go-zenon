@@ -1249,6 +1249,10 @@ type SidecarEntry struct {
 // ErrInvalidSidecarKey is returned when a SidecarEntry carries an empty RelKey.
 var ErrInvalidSidecarKey = errors.New("storage: empty witness sidecar key")
 
+// ErrSidecarsWithoutHeights is returned when BatchCommitter.Commit is called
+// with staged [0x11] witness sidecar entries but zero staged frontier heights.
+var ErrSidecarsWithoutHeights = errors.New("storage: cannot commit witness sidecars without staged heights")
+
 // Add commits height == currentHeight + 1 with forward patch p, computing and
 // storing the exact inverse rollback patch [0x77], optional forward patch [0x66],
 // updating HotStateCache deterministically, and publishing a new FrontierView.
@@ -2202,6 +2206,14 @@ func (bc *BatchCommitter) Len() int {
 	return len(bc.heights)
 }
 
+// SidecarCount returns the number of [0x11] witness sidecar entries currently staged in the batch.
+func (bc *BatchCommitter) SidecarCount() int {
+	if bc == nil || bc.done {
+		return 0
+	}
+	return len(bc.sidecars)
+}
+
 // CurrentHeight returns the latest staged height (or startHeight if empty).
 func (bc *BatchCommitter) CurrentHeight() uint64 {
 	return bc.curHeight
@@ -2443,6 +2455,9 @@ func (bc *BatchCommitter) Commit() error {
 	defer bc.Abort()
 
 	if len(bc.heights) == 0 {
+		if len(bc.sidecars) > 0 {
+			return ErrSidecarsWithoutHeights
+		}
 		return nil
 	}
 

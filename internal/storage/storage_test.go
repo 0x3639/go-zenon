@@ -2395,3 +2395,49 @@ func TestHotCachePQAddressAndCachedPubKeyRollbackSafety(t *testing.T) {
 		t.Fatalf("restored AccountStore[0x09] after Pop = (len=%d, ok=%v, err=%v), want 1313B pkGen1", len(restored), ok, err)
 	}
 }
+
+func TestBatchCommitterRejectsSidecarsWithoutHeights(t *testing.T) {
+	t.Parallel()
+
+	eng := NewMemEngine()
+	defer eng.Close()
+	vs, err := NewVersionedStore(eng, DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	defer vs.Close()
+
+	// Empty BatchCommitter with neither heights nor sidecars remains a clean no-op.
+	bcEmpty, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(empty): %v", err)
+	}
+	if err := bcEmpty.Commit(); err != nil {
+		t.Fatalf("empty Commit() = %v, want nil", err)
+	}
+
+	// BatchCommitter with staged [0x11] sidecars and zero staged heights MUST fail closed
+	// with ErrSidecarsWithoutHeights rather than silently dropping sidecar writes.
+	bcSidecarOnly, err := vs.NewBatchCommitter()
+	if err != nil {
+		t.Fatalf("NewBatchCommitter(sidecar-only): %v", err)
+	}
+	relKey := bytes.Repeat([]byte{0x42}, 32)
+	if err := bcSidecarOnly.StageSidecars([]SidecarEntry{{
+		RelKey: relKey,
+		Value:  []byte("witness-blob"),
+	}}); err != nil {
+		t.Fatalf("StageSidecars: %v", err)
+	}
+	if err := bcSidecarOnly.Commit(); !errors.Is(err, ErrSidecarsWithoutHeights) {
+		t.Fatalf("sidecar-only Commit() = %v, want ErrSidecarsWithoutHeights", err)
+	}
+
+	physKey := append([]byte{PrefixWitnessSidecar}, relKey...)
+	if _, closer, err := eng.Get(physKey); !errors.Is(err, ErrNotFound) {
+		if closer != nil {
+			_ = closer.Close()
+		}
+		t.Fatalf("unexpected persisted sidecar after rejected Commit: err=%v", err)
+	}
+}

@@ -1204,9 +1204,13 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			return nil, nil
 		}
 		staged := bc.Len()
+		sidecars := bc.SidecarCount()
 		bc.Abort()
 		if staged != 0 {
 			return nil, staleCommitterErr(fmt.Errorf("%w: coalesced batch has no items but %d staged heights", storage.ErrHeightMismatch, staged))
+		}
+		if sidecars != 0 {
+			return nil, staleCommitterErr(fmt.Errorf("%w: coalesced batch has no items but %d staged sidecars", storage.ErrSidecarsWithoutHeights, sidecars))
 		}
 		return nil, nil
 	}
@@ -1995,33 +1999,69 @@ func reconcileStateTreeToView(tree *smt.Tree, sporkIdx *SporkIndex, view *storag
 		}
 		return nil
 	}
-	if !tree.Initialized() {
-		_, err := tree.BuildFromLogicalReader(view, view.Height)
-		return err
-	}
-	if tree.Height() > view.Height {
-		if _, err := tree.RollbackTo(view.Height); err != nil {
-			if errors.Is(err, smt.ErrBelowBaseHeight) {
-				if rErr := tree.Reset(); rErr != nil {
-					return rErr
-				}
-				_, bErr := tree.BuildFromLogicalReader(view, view.Height)
-				return bErr
-			}
+	initDone, treeH, _ := tree.Frontier()
+	freshlyBuilt := false
+	if !initDone {
+		if _, err := tree.BuildFromLogicalReader(view, view.Height); err != nil {
 			return err
 		}
-	} else if tree.Height() < view.Height {
+		freshlyBuilt = true
+	} else if treeH > view.Height {
+		if _, err := tree.RollbackTo(view.Height); err != nil {
+			if !errors.Is(err, smt.ErrBelowBaseHeight) {
+				return err
+			}
+			if rErr := tree.Reset(); rErr != nil {
+				return rErr
+			}
+			if _, bErr := tree.BuildFromLogicalReader(view, view.Height); bErr != nil {
+				return bErr
+			}
+			freshlyBuilt = true
+		} else if !tree.Initialized() {
+			// Rolling back below an unpruned rebuilt BaseHeight wipes [0x10] cleanly;
+			// since StateRoot remains active at view.Height, rebuild at view.Height.
+			if _, bErr := tree.BuildFromLogicalReader(view, view.Height); bErr != nil {
+				return bErr
+			}
+			freshlyBuilt = true
+		}
+	} else if treeH < view.Height {
 		if err := tree.Reset(); err != nil {
 			return err
 		}
 		if _, err := tree.BuildFromLogicalReader(view, view.Height); err != nil {
 			return err
 		}
+		freshlyBuilt = true
+	}
+
+	initDone, treeH, treeRoot := tree.Frontier()
+	if !initDone || treeH != view.Height {
+		return fmt.Errorf("chain: smt-v1 frontier (init=%v, height=%d) != view height %d", initDone, treeH, view.Height)
 	}
 	ms := NewMomentumStoreReader(view, nil, nil, nil)
-	if fm, err := ms.FrontierHeader(); err != nil {
+	hh, err := ms.Identifier()
+	if err != nil {
 		return err
-	} else if fm != nil && fm.Version >= 3 && fm.StateRoot != types.ZeroHash && tree.Root() != fm.StateRoot {
+	}
+	if hh.Height != view.Height || hh.Hash != view.Hash {
+		return fmt.Errorf("chain: frontier identifier (%d, %s) != view (%d, %s)",
+			hh.Height, hh.Hash, view.Height, view.Hash)
+	}
+	fm, err := ms.FrontierHeader()
+	if err != nil {
+		return err
+	}
+	if fm == nil || fm.Height != view.Height || fm.Hash != view.Hash {
+		return fmt.Errorf("chain: missing or mismatched canonical momentum header at view (%d, %s)",
+			view.Height, view.Hash)
+	}
+	if fm.Version >= 3 && treeRoot != fm.StateRoot {
+		if freshlyBuilt {
+			return fmt.Errorf("chain: smt-v1 rebuilt root %s != canonical momentum %d StateRoot %s",
+				treeRoot, fm.Height, fm.StateRoot)
+		}
 		if rErr := tree.Reset(); rErr != nil {
 			return rErr
 		}
@@ -2046,22 +2086,29 @@ func (mp *MomentumPool) commitSingleStateTreeLocked(
 	if mp.stateTree == nil || m == nil || !isStateRootActiveAt(mp.sporkIdx, m.Height) {
 		return nil
 	}
+	initDone, treeH, treeRoot := mp.stateTree.Frontier()
 	if staged != nil {
-		if !mp.stateTree.Initialized() && staged.BaseRoot() == smt.EmptyHash {
-			return mp.stateTree.CommitStaged(m.Height, staged)
-		}
-		if mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height && mp.stateTree.Root() == staged.BaseRoot() {
+		if (!initDone && staged.FromInit() && staged.BaseRoot() == smt.EmptyHash) ||
+			(initDone && !staged.FromInit() && treeH+1 == m.Height && treeRoot == staged.BaseRoot()) {
+			if m.Version >= 3 && staged.NextRoot() != m.StateRoot {
+				return fmt.Errorf("chain: staged smt-v1 root %s != momentum %d StateRoot %s",
+					staged.NextRoot(), m.Height, m.StateRoot)
+			}
 			return mp.stateTree.CommitStaged(m.Height, staged)
 		}
 	}
-	if !mp.stateTree.Initialized() {
-		initStaged, _, err := mp.stateTree.StageFromLogicalReaderAndPatch(preView, fullPatch)
+	if !initDone {
+		initStaged, nextRoot, err := mp.stateTree.StageFromLogicalReaderAndPatch(preView, fullPatch)
 		if err != nil {
 			return err
 		}
+		if m.Version >= 3 && nextRoot != m.StateRoot {
+			return fmt.Errorf("chain: restaged init smt-v1 root %s != momentum %d StateRoot %s",
+				nextRoot, m.Height, m.StateRoot)
+		}
 		return mp.stateTree.CommitStaged(m.Height, initStaged)
 	}
-	if mp.stateTree.Height()+1 != m.Height {
+	if treeH+1 != m.Height {
 		postView := mp.nomStore.AcquireView()
 		if postView == nil {
 			return ErrMomentumPoolClosed
@@ -2069,8 +2116,15 @@ func (mp *MomentumPool) commitSingleStateTreeLocked(
 		defer postView.Release()
 		return reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, postView)
 	}
-	_, err := mp.stateTree.ApplyNomPatch(m.Height, fullPatch)
-	return err
+	patchStaged, nextRoot, err := mp.stateTree.StageNomPatch(fullPatch)
+	if err != nil {
+		return err
+	}
+	if m.Version >= 3 && nextRoot != m.StateRoot {
+		return fmt.Errorf("chain: restaged smt-v1 root %s != momentum %d StateRoot %s",
+			nextRoot, m.Height, m.StateRoot)
+	}
+	return mp.stateTree.CommitStaged(m.Height, patchStaged)
 }
 
 func (mp *MomentumPool) commitCoalescedStateTreeLocked(
@@ -2085,17 +2139,30 @@ func (mp *MomentumPool) commitCoalescedStateTreeLocked(
 		if !isStateRootActiveAt(mp.sporkIdx, m.Height) {
 			continue
 		}
+		initDone, treeH, treeRoot := mp.stateTree.Frontier()
 		if item.StagedSMT != nil {
-			if (!mp.stateTree.Initialized() && item.StagedSMT.BaseRoot() == smt.EmptyHash) ||
-				(mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height && mp.stateTree.Root() == item.StagedSMT.BaseRoot()) {
+			if (!initDone && item.StagedSMT.FromInit() && item.StagedSMT.BaseRoot() == smt.EmptyHash) ||
+				(initDone && !item.StagedSMT.FromInit() && treeH+1 == m.Height && treeRoot == item.StagedSMT.BaseRoot()) {
+				if m.Version >= 3 && item.StagedSMT.NextRoot() != m.StateRoot {
+					return fmt.Errorf("chain: staged smt-v1 root %s != momentum %d StateRoot %s",
+						item.StagedSMT.NextRoot(), m.Height, m.StateRoot)
+				}
 				if err := mp.stateTree.CommitStaged(m.Height, item.StagedSMT); err != nil {
 					return err
 				}
 				continue
 			}
 		}
-		if mp.stateTree.Initialized() && mp.stateTree.Height()+1 == m.Height {
-			if _, err := mp.stateTree.ApplyNomPatch(m.Height, item.FullPatch); err != nil {
+		if initDone && treeH+1 == m.Height {
+			patchStaged, nextRoot, err := mp.stateTree.StageNomPatch(item.FullPatch)
+			if err != nil {
+				return err
+			}
+			if m.Version >= 3 && nextRoot != m.StateRoot {
+				return fmt.Errorf("chain: restaged smt-v1 root %s != momentum %d StateRoot %s",
+					nextRoot, m.Height, m.StateRoot)
+			}
+			if err := mp.stateTree.CommitStaged(m.Height, patchStaged); err != nil {
 				return err
 			}
 			continue
@@ -2114,12 +2181,20 @@ func (mp *MomentumPool) commitCoalescedStateTreeLocked(
 			}
 			applyPatchToOverlay(ov, rb)
 		}
-		if mp.stateTree.Initialized() {
+		if initDone {
 			if err := mp.stateTree.Reset(); err != nil {
 				return err
 			}
 		}
-		if _, err := mp.stateTree.BuildFromLogicalReader(&overlayKVReader{ov: ov}, m.Height); err != nil {
+		initStaged, nextRoot, err := mp.stateTree.StageFromLogicalReaderAndPatch(&overlayKVReader{ov: ov}, nil)
+		if err != nil {
+			return err
+		}
+		if m.Version >= 3 && nextRoot != m.StateRoot {
+			return fmt.Errorf("chain: rebuilt smt-v1 root %s != momentum %d StateRoot %s",
+				nextRoot, m.Height, m.StateRoot)
+		}
+		if err := mp.stateTree.CommitStaged(m.Height, initStaged); err != nil {
 			return err
 		}
 	}

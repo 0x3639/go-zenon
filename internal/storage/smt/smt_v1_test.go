@@ -5,8 +5,11 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"math"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
@@ -688,13 +691,13 @@ func TestSameValuePutSiblingCollapseStaleClosureAndConcurrentProvePrune(t *testi
 	}
 	dummyBatch := eng.NewBatch()
 	defer dummyBatch.Close()
-	_, staleRollbackApply, err := tr.WriteRollbackToBatch(dummyBatch, 11)
+	_, staleRollbackApply, err := tr.writeRollbackToBatch(dummyBatch, 11)
 	if err != nil {
-		t.Fatalf("WriteRollbackToBatch: %v", err)
+		t.Fatalf("writeRollbackToBatch: %v", err)
 	}
-	staleResetApply, err := tr.WriteResetToBatch(dummyBatch)
+	staleResetApply, err := tr.writeResetToBatch(dummyBatch)
 	if err != nil {
-		t.Fatalf("WriteResetToBatch: %v", err)
+		t.Fatalf("writeResetToBatch: %v", err)
 	}
 	// Advance tree to 13 before invoking stale closures!
 	if _, err := tr.ApplyMutations(13, []Mutation{{Key: kB, Value: []byte("v13")}}); err != nil {
@@ -1126,5 +1129,190 @@ func BenchmarkBuild100kKeys(b *testing.B) {
 			b.Fatalf("stageSortedOpsFromRoot failed: root=%s err=%v", root, err)
 		}
 		_ = eng.Close()
+	}
+}
+
+type hookedGetEngine struct {
+	storage.KVEngine
+	onGet func(key []byte)
+}
+
+func (h *hookedGetEngine) Get(key []byte) ([]byte, io.Closer, error) {
+	if h.onGet != nil {
+		h.onGet(key)
+	}
+	return h.KVEngine.Get(key)
+}
+
+func TestPruneBelowDetectsConcurrentExternalBatchAndMaxUint64Boundary(t *testing.T) {
+	t.Parallel()
+
+	var nilStaged *StagedPatch
+	if nilStaged.FromInit() {
+		t.Fatal("nil StagedPatch.FromInit() = true, want false")
+	}
+
+	emptyReader := storage.NewMemEngine()
+	defer emptyReader.Close()
+
+	// 1. T1-01 (Direction A: PruneBelow in progress -> concurrent CommitStagedWithBatch blocks on commitMu):
+	baseEng := storage.NewMemEngine()
+	defer baseEng.Close()
+	var hookActive atomic.Bool
+	pruneAtJournal := make(chan struct{})
+	releasePrune := make(chan struct{})
+	eng := &hookedGetEngine{
+		KVEngine: baseEng,
+		onGet: func(key []byte) {
+			if len(key) == metaIndexedKeyLen && key[5] == metaTagJournal && hookActive.CompareAndSwap(true, false) {
+				close(pruneAtJournal)
+				<-releasePrune
+			}
+		},
+	}
+
+	tr, err := OpenTree(eng, TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree: %v", err)
+	}
+	initPatch := storage.NewPatch()
+	initPatch.Put(makeCommittedAcctKey(0x02, 1, 0x03), []byte("v1"))
+	initStaged, _, err := tr.StageFromLogicalReaderAndPatch(emptyReader, initPatch)
+	if err != nil {
+		t.Fatalf("StageFromLogicalReaderAndPatch: %v", err)
+	}
+	if !initStaged.FromInit() {
+		t.Fatal("initStaged.FromInit() = false, want true")
+	}
+	if err := tr.CommitStaged(10, initStaged); err != nil {
+		t.Fatalf("CommitStaged(10): %v", err)
+	}
+
+	p11 := storage.NewPatch()
+	p11.Put(makeCommittedAcctKey(0x02, 1, 0x03), []byte("v2"))
+	incStaged, _, err := tr.StageNomPatch(p11)
+	if err != nil {
+		t.Fatalf("StageNomPatch(11): %v", err)
+	}
+	if incStaged.FromInit() {
+		t.Fatal("incStaged.FromInit() = true, want false")
+	}
+	if err := tr.CommitStaged(11, incStaged); err != nil {
+		t.Fatalf("CommitStaged(11): %v", err)
+	}
+
+	p12 := storage.NewPatch()
+	p12.Put(makeCommittedAcctKey(0x02, 99, 0x03), []byte("concurrent-ext-12"))
+	st12, _, err := tr.StageNomPatch(p12)
+	if err != nil {
+		t.Fatalf("StageNomPatch(12): %v", err)
+	}
+
+	hookActive.Store(true)
+	pruneErrCh := make(chan error, 1)
+	go func() {
+		_, pErr := tr.PruneBelow(11)
+		pruneErrCh <- pErr
+	}()
+	<-pruneAtJournal
+
+	extErrCh := make(chan error, 1)
+	go func() {
+		extBatch := baseEng.NewBatch()
+		defer func() { _ = extBatch.Close() }()
+		extErrCh <- tr.CommitStagedWithBatch(extBatch, 12, st12, func(b storage.KVBatch) error {
+			return b.Commit(false)
+		})
+	}()
+	close(releasePrune)
+
+	if err := <-pruneErrCh; err != nil {
+		t.Fatalf("PruneBelow(11) err = %v", err)
+	}
+	if err := <-extErrCh; err != nil {
+		t.Fatalf("CommitStagedWithBatch(12) err = %v", err)
+	}
+	if tr.BaseHeight() != 11 || tr.Height() != 12 {
+		t.Fatalf("frontier after Direction A = (base=%d, height=%d), want (11, 12)", tr.BaseHeight(), tr.Height())
+	}
+
+	// Direction B (Codex reproduction): external disk commit has completed inside commitBatch(dst),
+	// before applyLocked() updates in-memory state, while a second goroutine invokes PruneBelow(12).
+	// commitMu MUST block PruneBelow until CommitStagedWithBatch finishes memory publication so
+	// neither callback fails with ErrStaleBaseRoot and OpenTree succeeds cleanly!
+	p13 := storage.NewPatch()
+	p13.Put(makeCommittedAcctKey(0x02, 1, 0x03), []byte("v3-retires-v2"))
+	st13, wantRoot13, err := tr.StageNomPatch(p13)
+	if err != nil {
+		t.Fatalf("StageNomPatch(13): %v", err)
+	}
+	diskCommitted := make(chan struct{})
+	pruneStarted := make(chan struct{})
+	prune12ErrCh := make(chan error, 1)
+	ext13ErrCh := make(chan error, 1)
+
+	go func() {
+		extBatch := baseEng.NewBatch()
+		defer func() { _ = extBatch.Close() }()
+		ext13ErrCh <- tr.CommitStagedWithBatch(extBatch, 13, st13, func(b storage.KVBatch) error {
+			if cErr := b.Commit(false); cErr != nil {
+				return cErr
+			}
+			close(diskCommitted)
+			<-pruneStarted
+			return nil
+		})
+	}()
+	<-diskCommitted
+	go func() {
+		close(pruneStarted)
+		_, pErr := tr.PruneBelow(12)
+		prune12ErrCh <- pErr
+	}()
+
+	if err := <-ext13ErrCh; err != nil {
+		t.Fatalf("CommitStagedWithBatch(13) err = %v", err)
+	}
+	if err := <-prune12ErrCh; err != nil {
+		t.Fatalf("PruneBelow(12) err = %v", err)
+	}
+	if tr.BaseHeight() != 12 || tr.Height() != 13 || tr.Root() != wantRoot13 {
+		t.Fatalf("frontier after Direction B = (base=%d, height=%d, root=%s), want (12, 13, %s)",
+			tr.BaseHeight(), tr.Height(), tr.Root(), wantRoot13)
+	}
+	reopenedAfterRace, err := OpenTree(baseEng, TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree after concurrent external batch + prune failed: %v", err)
+	}
+	if reopenedAfterRace.BaseHeight() != 12 || reopenedAfterRace.Height() != 13 || reopenedAfterRace.Root() != wantRoot13 {
+		t.Fatalf("reopened frontier = (base=%d, height=%d, root=%s), want (12, 13, %s)",
+			reopenedAfterRace.BaseHeight(), reopenedAfterRace.Height(), reopenedAfterRace.Root(), wantRoot13)
+	}
+
+	// 2. T1-05: PruneBelow(math.MaxUint64) must terminate cleanly without uint64 wraparound.
+	maxEng := storage.NewMemEngine()
+	defer maxEng.Close()
+	maxTree, err := OpenTree(maxEng, TreeOptions{})
+	if err != nil {
+		t.Fatalf("OpenTree(max): %v", err)
+	}
+	stMaxInit, _, err := maxTree.StageFromLogicalReaderAndPatch(emptyReader, initPatch)
+	if err != nil {
+		t.Fatalf("StageFromLogicalReaderAndPatch(max): %v", err)
+	}
+	if err := maxTree.CommitStaged(math.MaxUint64-1, stMaxInit); err != nil {
+		t.Fatalf("CommitStaged(MaxUint64-1): %v", err)
+	}
+	if _, err := maxTree.ApplyNomPatch(math.MaxUint64, p11); err != nil {
+		t.Fatalf("ApplyNomPatch(MaxUint64): %v", err)
+	}
+	if pruned, err := maxTree.PruneBelow(math.MaxUint64); err != nil || pruned == 0 {
+		t.Fatalf("PruneBelow(MaxUint64) = (%d, %v), want (>0, nil)", pruned, err)
+	}
+	if maxTree.BaseHeight() != math.MaxUint64 {
+		t.Fatalf("BaseHeight after MaxUint64 prune = %d, want MaxUint64", maxTree.BaseHeight())
+	}
+	if pruned, err := maxTree.PruneBelow(math.MaxUint64); err != nil || pruned != 0 {
+		t.Fatalf("idempotent PruneBelow(MaxUint64) = (%d, %v), want (0, nil)", pruned, err)
 	}
 }
