@@ -416,15 +416,22 @@ type FeeTokenPair struct {
 	AccumulatedFee common.Uint256
 }
 
+func wrapBridgeInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapBridgeInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -451,8 +458,8 @@ func GetBridgeInfo(ctx abi_common.VmContext) (*BridgeInfo, error) {
 		return DefaultBridgeInfo(ctx.Params()), nil
 	}
 	bi := &BridgeInfo{}
-	if err := ABI().UnpackVariable(bi, "bridgeInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(bi, "bridgeInfo", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return bi, nil
 }
@@ -472,10 +479,13 @@ func SaveBridgeInfo(ctx abi_common.VmContext, bi *BridgeInfo) error {
 		bi.Metadata,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := BridgeInfoKey()
-	return ctx.SetStorage(k[:], packed)
+	if err := ctx.SetStorage(k[:], packed); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // GetOrchestratorInfo loads [0x04], defaulting to all-zero OrchestratorInfo when absent.
@@ -489,8 +499,8 @@ func GetOrchestratorInfo(ctx abi_common.VmContext) (*OrchestratorInfo, error) {
 		return &OrchestratorInfo{}, nil
 	}
 	oi := &OrchestratorInfo{}
-	if err := ABI().UnpackVariable(oi, "orchestratorInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(oi, "orchestratorInfo", raw); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	return oi, nil
 }
@@ -506,10 +516,10 @@ func SaveOrchestratorInfo(ctx abi_common.VmContext, oi *OrchestratorInfo) error 
 		oi.AllowKeyGenHeight,
 	)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	k := OrchestratorInfoKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapBridgeInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetNetworkInfo loads [0x05] || be_u32(class) || be_u32(chainID), returning
@@ -524,13 +534,13 @@ func GetNetworkInfo(ctx abi_common.VmContext, networkClass, chainID uint32) (*Ne
 		return nil, vmerr.ErrUnknownNetwork
 	}
 	var nr networkInfoRaw
-	if err := ABI().UnpackVariable(&nr, "networkInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(&nr, "networkInfo", raw); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	pairs := make([]TokenPair, len(nr.TokenPairs))
 	for i, tpBytes := range nr.TokenPairs {
-		if err := ABI().UnpackVariable(&pairs[i], "tokenPair", tpBytes); err != nil {
-			return nil, err
+		if err := ABI().UnpackExactVariable(&pairs[i], "tokenPair", tpBytes); err != nil {
+			return nil, wrapBridgeInternalErr(err)
 		}
 	}
 	return &NetworkInfo{
@@ -560,7 +570,7 @@ func SaveNetworkInfo(ctx abi_common.VmContext, ni *NetworkInfo) error {
 			tp.Metadata,
 		)
 		if err != nil {
-			return err
+			return wrapBridgeInternalErr(err)
 		}
 		tpBytes[i] = enc
 	}
@@ -574,16 +584,16 @@ func SaveNetworkInfo(ctx abi_common.VmContext, ni *NetworkInfo) error {
 		tpBytes,
 	)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	k := NetworkInfoKey(ni.NetworkClass, ni.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapBridgeInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteNetworkInfo deletes [0x05] || be_u32(networkClass) || be_u32(chainID).
 func DeleteNetworkInfo(ctx abi_common.VmContext, networkClass, chainID uint32) error {
 	k := NetworkInfoKey(networkClass, chainID)
-	return ctx.DeleteStorage(k[:])
+	return wrapBridgeInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // GetWrapTokenRequestById resolves [0x06] || id -> height and loads [0x01] || ... || id.
@@ -597,8 +607,8 @@ func GetWrapTokenRequestById(ctx abi_common.VmContext, id types.Hash) (*WrapToke
 		return nil, vmerr.ErrDataNonExistent
 	}
 	var rp RequestPair
-	if err := ABI().UnpackVariable(&rp, "requestPair", rawPair); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(&rp, "requestPair", rawPair); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	wk := WrapRequestKey(rp.CreationMomentumHeight, id)
 	rawReq, ok, err := getRaw(ctx, wk)
@@ -609,8 +619,8 @@ func GetWrapTokenRequestById(ctx abi_common.VmContext, id types.Hash) (*WrapToke
 		return nil, vmerr.ErrDataNonExistent
 	}
 	req := &WrapTokenRequest{Id: id}
-	if err := ABI().UnpackVariable(req, "wrapRequest", rawReq); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(req, "wrapRequest", rawReq); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	return req, nil
 }
@@ -630,17 +640,17 @@ func SaveWrapTokenRequest(ctx abi_common.VmContext, req *WrapTokenRequest) error
 		req.CreationMomentumHeight,
 	)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	if err := ctx.SetStorage(WrapRequestKey(req.CreationMomentumHeight, req.Id), packedReq); err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	packedPair, err := ABI().PackVariable("requestPair", req.CreationMomentumHeight)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	pk := RequestPairKey(req.Id)
-	return ctx.SetStorage(pk[:], packedPair)
+	return wrapBridgeInternalErr(ctx.SetStorage(pk[:], packedPair))
 }
 
 // ListWrapTokenRequests iterates all [0x01] wrap requests in canonical
@@ -814,8 +824,8 @@ func GetUnwrapTokenRequest(ctx abi_common.VmContext, txHash types.Hash, logIndex
 		TransactionHash: txHash,
 		LogIndex:        logIndex,
 	}
-	if err := ABI().UnpackVariable(req, "unwrapRequest", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(req, "unwrapRequest", raw); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	return req, nil
 }
@@ -836,10 +846,10 @@ func SaveUnwrapTokenRequest(ctx abi_common.VmContext, req *UnwrapTokenRequest) e
 		req.Revoked,
 	)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	k := UnwrapRequestKey(req.TransactionHash, req.LogIndex)
-	return ctx.SetStorage(k[:], packed)
+	return wrapBridgeInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetFeeTokenPair loads [0x07] || zts, defaulting to AccumulatedFee == 0 when absent.
@@ -853,8 +863,8 @@ func GetFeeTokenPair(ctx abi_common.VmContext, zts types.ZenonTokenStandard) (*F
 	if !ok {
 		return fp, nil
 	}
-	if err := ABI().UnpackVariable(fp, "feeTokenPair", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(fp, "feeTokenPair", raw); err != nil {
+		return nil, wrapBridgeInternalErr(err)
 	}
 	return fp, nil
 }
@@ -863,10 +873,10 @@ func GetFeeTokenPair(ctx abi_common.VmContext, zts types.ZenonTokenStandard) (*F
 func SaveFeeTokenPair(ctx abi_common.VmContext, fp *FeeTokenPair) error {
 	packed, err := ABI().PackVariable("feeTokenPair", fp.AccumulatedFee)
 	if err != nil {
-		return err
+		return wrapBridgeInternalErr(err)
 	}
 	k := FeeTokenPairKey(fp.TokenStandard)
-	return ctx.SetStorage(k[:], packed)
+	return wrapBridgeInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // -----------------------------------------------------------------------------
@@ -1047,7 +1057,7 @@ func HaltMessageHash(chainID, tssNonce uint64) (types.Hash, error) {
 		common.FromUint64(tssNonce),
 	)
 	if err != nil {
-		return types.ZeroHash, err
+		return types.ZeroHash, wrapBridgeInternalErr(err)
 	}
 	return types.Hash(crypto.SHA3256(encoded)), nil
 }
@@ -1069,7 +1079,7 @@ func ChangeTssMessageHash(chainID, tssNonce uint64, pubKey33 []byte) (types.Hash
 		common.FromBytes32(x32),
 	)
 	if err != nil {
-		return types.ZeroHash, err
+		return types.ZeroHash, wrapBridgeInternalErr(err)
 	}
 	return types.Hash(crypto.SHA3256(encoded)), nil
 }

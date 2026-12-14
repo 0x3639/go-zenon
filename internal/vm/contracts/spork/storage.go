@@ -89,9 +89,9 @@ func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, vmerr.InternalError(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -108,8 +108,8 @@ func GetSporkInfo(ctx abi_common.VmContext, id types.Hash) (*SporkInfo, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &SporkInfo{}
-	if err := ABI().UnpackVariable(info, "sporkInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "sporkInfo", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return info, nil
 }
@@ -125,8 +125,11 @@ func SaveSporkInfo(ctx abi_common.VmContext, info *SporkInfo) error {
 		info.EnforcementHeight,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := SporkInfoKey(info.Id)
-	return ctx.SetStorage(k[:], packed)
+	if err := ctx.SetStorage(k[:], packed); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }

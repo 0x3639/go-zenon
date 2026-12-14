@@ -1386,6 +1386,7 @@ func TestReadEffectiveAuthRecordFromReaderEmptyValueParity(t *testing.T) {
 	t.Parallel()
 
 	addr := types.Address{0: types.UserAddrByte, 19: 0x77}
+	absentAddr := types.Address{0: types.UserAddrByte, 19: 0x78}
 	key := NomAuthRecordLogicalKey(addr)
 
 	mem := storage.NewMemEngine()
@@ -1399,8 +1400,14 @@ func TestReadEffectiveAuthRecordFromReaderEmptyValueParity(t *testing.T) {
 	}
 	_ = b.Close()
 
-	if _, found, err := ReadEffectiveAuthRecordFromReader(mem, addr, 10); err != nil || found {
-		t.Fatalf("KVReader empty AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	// Present-empty []byte{} AuthRecord MUST fail closed with ErrInvalidAuthRecord across
+	// raw KVReader, FrontierView, and MomentumStore.GetAuthRecord, while genuinely absent
+	// keys return (false, nil).
+	if _, found, err := ReadEffectiveAuthRecordFromReader(mem, addr, 10); found || !errors.Is(err, ErrInvalidAuthRecord) {
+		t.Fatalf("KVReader present-empty AuthRecord = (found=%v, err=%v), want (false, ErrInvalidAuthRecord)", found, err)
+	}
+	if _, found, err := ReadEffectiveAuthRecordFromReader(mem, absentAddr, 10); err != nil || found {
+		t.Fatalf("KVReader absent AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
 	}
 
 	vsEng := storage.NewMemEngine()
@@ -1417,8 +1424,18 @@ func TestReadEffectiveAuthRecordFromReaderEmptyValueParity(t *testing.T) {
 	}
 	view := vs.AcquireView()
 	defer view.Release()
-	if _, found, err := ReadEffectiveAuthRecordFromReader(view, addr, 10); err != nil || found {
-		t.Fatalf("FrontierView empty AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	if _, found, err := ReadEffectiveAuthRecordFromReader(view, addr, 10); found || !errors.Is(err, ErrInvalidAuthRecord) {
+		t.Fatalf("FrontierView present-empty AuthRecord = (found=%v, err=%v), want (false, ErrInvalidAuthRecord)", found, err)
+	}
+	if _, found, err := ReadEffectiveAuthRecordFromReader(view, absentAddr, 10); err != nil || found {
+		t.Fatalf("FrontierView absent AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	msView := NewMomentumStoreReader(view, nil, nil, nil)
+	if _, found, err := msView.GetAuthRecord(addr); found || !errors.Is(err, ErrInvalidAuthRecord) {
+		t.Fatalf("MomentumStore present-empty AuthRecord = (found=%v, err=%v), want (false, ErrInvalidAuthRecord)", found, err)
+	}
+	if _, found, err := msView.GetAuthRecord(absentAddr); err != nil || found {
+		t.Fatalf("MomentumStore absent AuthRecord = (found=%v, err=%v), want (false, nil)", found, err)
 	}
 }
 

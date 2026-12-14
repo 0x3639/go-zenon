@@ -885,5 +885,106 @@ func TestIsAcceleratorRunningExtremeTimestamps(t *testing.T) {
 		if ok, err := accelerator.IsAcceleratorRunning(ctxHigh, params); err != nil || ok {
 			t.Fatalf("IsAcceleratorRunning(ts=%d) = (%v, %v), want (false, nil)", ts, ok, err)
 		}
+
+	}
+}
+
+type failVoteAccelCtx struct {
+	*accelTestCtx
+	failIterPrefix []byte
+	failDeletePref []byte
+	injectedErr    error
+}
+
+func (f *failVoteAccelCtx) NewStorageIter(prefix []byte) (storage.KVIterator, error) {
+	if len(f.failIterPrefix) > 0 && bytes.HasPrefix(prefix, f.failIterPrefix) {
+		return nil, f.injectedErr
+	}
+	return f.accelTestCtx.NewStorageIter(prefix)
+}
+
+func (f *failVoteAccelCtx) DeleteStorage(key []byte) error {
+	if len(f.failDeletePref) > 0 && bytes.HasPrefix(key, f.failDeletePref) {
+		return f.injectedErr
+	}
+	return f.accelTestCtx.DeleteStorage(key)
+}
+
+func TestT2_03_UpdatePhaseDeletePillarVotesWrapsInternalErrors(t *testing.T) {
+	t.Parallel()
+	const genesisTs = int64(1_700_000_000)
+	params := common.AlphanetParams().WithGenesis(genesisTs, types.DefaultSporkAddress)
+	c := accelerator.NewContract(params, true)
+	updatePhaseM, _ := c.GetMethod(accelerator.SelectorUpdatePhase)
+
+	var owner types.Address
+	owner[19] = 0x51
+	projID := types.Hash{0x71}
+	oldPhaseID := types.Hash{0x72}
+	updData, err := accelerator.ABI().PackMethod("UpdatePhase", projID, "PhNext", "Desc", "https://zenon.network", common.FromUint64(10), common.FromUint64(20))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newSeeded := func() *accelTestCtx {
+		base := newAccelTestCtx(100, uint64(genesisTs+500), params)
+		if err := accelerator.SaveProject(base, &accelerator.Project{
+			Id: projID, Owner: owner, Name: "VoteErrProj", Description: "D", Url: "https://zenon.network",
+			ZnnFundsNeeded: common.FromUint64(100), QsrFundsNeeded: common.FromUint64(100),
+			CreationTimestamp: genesisTs + 100, LastUpdateTimestamp: genesisTs + 100,
+			Status: accelerator.StatusActive, PhaseIds: []types.Hash{oldPhaseID},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := accelerator.SavePhase(base, &accelerator.Phase{
+			Id: oldPhaseID, ProjectId: projID, Name: "Ph1", Description: "D", Url: "https://zenon.network",
+			ZnnFundsNeeded: common.FromUint64(10), QsrFundsNeeded: common.FromUint64(20),
+			CreationTimestamp: genesisTs + 200, Status: accelerator.StatusVoting,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := abi_common.SaveVotableHash(base, oldPhaseID); err != nil {
+			t.Fatal(err)
+		}
+		if err := abi_common.SavePillarVote(base, &abi_common.PillarVote{
+			Id: oldPhaseID, Name: "Pil1", Vote: accelerator.VoteYes,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return base
+	}
+
+	votePref := abi_common.PillarVotePrefix(oldPhaseID)
+	diskFault := errors.New("simulated pebble storage fault")
+
+	// 1. NewStorageIter failure inside deletePillarVotes -> vmerr.InternalError.
+	iterCtx := &failVoteAccelCtx{
+		accelTestCtx:   newSeeded(),
+		failIterPrefix: votePref[:],
+		injectedErr:    diskFault,
+	}
+	if _, err := updatePhaseM.ReceiveBlock(iterCtx, &nom.AccountBlock{Hash: types.Hash{0x73}, Address: owner, Data: updData}); err == nil || !vmerr.IsInternalError(err) || !errors.Is(err, diskFault) {
+		t.Fatalf("UpdatePhase deletePillarVotes NewStorageIter err = %v, want vmerr.InternalError wrapping diskFault", err)
+	}
+
+	// 2. DeleteStorage failure inside deletePillarVotes -> vmerr.InternalError.
+	delCtx := &failVoteAccelCtx{
+		accelTestCtx:   newSeeded(),
+		failDeletePref: votePref[:],
+		injectedErr:    diskFault,
+	}
+	if _, err := updatePhaseM.ReceiveBlock(delCtx, &nom.AccountBlock{Hash: types.Hash{0x74}, Address: owner, Data: updData}); err == nil || !vmerr.IsInternalError(err) || !errors.Is(err, diskFault) {
+		t.Fatalf("UpdatePhase deletePillarVotes DeleteStorage err = %v, want vmerr.InternalError wrapping diskFault", err)
+	}
+
+	// 3. Overlong stored votableHash (33 bytes instead of 32) -> vmerr.InternalError.
+	overlongCtx := newSeeded()
+	vhKey := abi_common.VotableHashKey(oldPhaseID)
+	packedVH, _ := abi_common.CommonABI().PackVariable("votableHash", true)
+	if err := overlongCtx.SetStorage(vhKey[:], append(packedVH, 0x00)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := abi_common.GetVotableHash(overlongCtx, oldPhaseID); err == nil || !vmerr.IsInternalError(err) {
+		t.Fatalf("GetVotableHash(overlong 33B) = %v, want vmerr.InternalError", err)
 	}
 }

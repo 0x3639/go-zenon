@@ -81,15 +81,22 @@ type SentinelInfo struct {
 	QsrAmount             common.Uint256
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -106,8 +113,8 @@ func GetSentinelInfo(ctx abi_common.VmContext, owner types.Address) (*SentinelIn
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &SentinelInfo{}
-	if err := ABI().UnpackVariable(info, "sentinelInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "sentinelInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return info, nil
 }
@@ -123,17 +130,17 @@ func SaveSentinelInfo(ctx abi_common.VmContext, info *SentinelInfo) error {
 		info.QsrAmount,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := SentinelInfoKey(info.Owner)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // ListSentinels returns all [0x01] || owner records in ascending KV key order.
 func ListSentinels(ctx abi_common.VmContext) ([]*SentinelInfo, error) {
 	it, err := ctx.NewStorageIter([]byte{PrefixSentinelInfo})
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
 	var out []*SentinelInfo
 	for ok := it.First(); ok; ok = it.Next() {
@@ -141,19 +148,19 @@ func ListSentinels(ctx abi_common.VmContext) ([]*SentinelInfo, error) {
 			continue
 		}
 		info := &SentinelInfo{}
-		if decErr := ABI().UnpackVariable(info, "sentinelInfo", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(info, "sentinelInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, wrapInternalErr(decErr)
 		}
 		out = append(out, info)
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, wrapInternalErr(closeErr)
 	}
 	return out, nil
 }

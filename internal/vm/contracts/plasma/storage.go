@@ -124,15 +124,22 @@ type FusedAmount struct {
 	Amount      common.Uint256
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -149,8 +156,8 @@ func GetFusionInfo(ctx abi_common.VmContext, owner types.Address, id types.Hash)
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &FusionInfo{Owner: owner, Id: id}
-	if err := ABI().UnpackVariable(info, "fusionInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "fusionInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return info, nil
 }
@@ -159,16 +166,16 @@ func GetFusionInfo(ctx abi_common.VmContext, owner types.Address, id types.Hash)
 func SaveFusionInfo(ctx abi_common.VmContext, info *FusionInfo) error {
 	packed, err := ABI().PackVariable("fusionInfo", info.Amount, info.ExpirationHeight, info.Beneficiary)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := FusionInfoKey(info.Owner, info.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteFusionInfo deletes [0x01] || owner || id.
 func DeleteFusionInfo(ctx abi_common.VmContext, owner types.Address, id types.Hash) error {
 	k := FusionInfoKey(owner, id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // GetFusedAmount loads [0x02] || beneficiary, returning 0 when absent.
@@ -179,8 +186,8 @@ func GetFusedAmount(ctx abi_common.VmContext, beneficiary types.Address) (common
 		return common.ZeroUint256(), err
 	}
 	var fa FusedAmount
-	if err := ABI().UnpackVariable(&fa, "fusedAmount", raw); err != nil {
-		return common.ZeroUint256(), err
+	if err := ABI().UnpackExactVariable(&fa, "fusedAmount", raw); err != nil {
+		return common.ZeroUint256(), wrapInternalErr(err)
 	}
 	return fa.Amount, nil
 }
@@ -191,9 +198,9 @@ func putFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount 
 	k := FusedAmountKey(beneficiary)
 	packed, err := ABI().PackVariable("fusedAmount", amount)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // SaveFusedAmount encodes and writes [0x02] || beneficiary (32-byte BE ABI uint256),
@@ -201,7 +208,7 @@ func putFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount 
 func SaveFusedAmount(ctx abi_common.VmContext, beneficiary types.Address, amount common.Uint256) error {
 	if amount.IsZero() {
 		k := FusedAmountKey(beneficiary)
-		return ctx.DeleteStorage(k[:])
+		return wrapInternalErr(ctx.DeleteStorage(k[:]))
 	}
 	return putFusedAmount(ctx, beneficiary, amount)
 }
@@ -219,8 +226,8 @@ func GetPlasmaVariables(ctx abi_common.VmContext) (pow.PlasmaVariables, error) {
 		return pow.DefaultPlasmaVariablesForSporkMask(ctx.Params(), ctx.SporkMask()), nil
 	}
 	var vars pow.PlasmaVariables
-	if err := ABI().UnpackVariable(&vars, "plasmaVariables", raw); err != nil {
-		return pow.PlasmaVariables{}, err
+	if err := ABI().UnpackExactVariable(&vars, "plasmaVariables", raw); err != nil {
+		return pow.PlasmaVariables{}, wrapInternalErr(err)
 	}
 	return vars, nil
 }
@@ -236,8 +243,8 @@ func SavePlasmaVariables(ctx abi_common.VmContext, vars pow.PlasmaVariables) err
 		vars.PriceChangeDenominator,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := PlasmaVariablesKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }

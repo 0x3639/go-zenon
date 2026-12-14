@@ -323,11 +323,11 @@ func ResolveLegacyEd25519Exposure(
 		if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
 			return 0, [32]byte{}, vmerr.InternalError(sErr)
 		}
-		if len(raw) > 0 {
+		if sErr == nil && raw != nil {
 			if len(raw) != crypto.Ed25519PubKeySize ||
 				crypto.ValidateEd25519PublicKey(raw) != nil ||
 				types.PubKeyToAddress(raw) != targetAddress {
-				return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+				return 0, [32]byte{}, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, chain.ErrCorruptEncoding)
 			}
 			copy(extPK[:], raw)
 			foundExt = true
@@ -337,7 +337,7 @@ func ResolveLegacyEd25519Exposure(
 		pk, ok, gErr := ms.GetExternalEd25519Reveal(targetAddress)
 		if gErr != nil {
 			if errors.Is(gErr, chain.ErrCorruptEncoding) {
-				return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+				return 0, [32]byte{}, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, gErr)
 			}
 			return 0, [32]byte{}, vmerr.InternalError(gErr)
 		}
@@ -351,16 +351,16 @@ func ResolveLegacyEd25519Exposure(
 	acctPK, foundAcct, aErr := acct.GetLegacyEd25519PK()
 	if aErr != nil {
 		if errors.Is(aErr, chain.ErrCorruptEncoding) {
-			return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+			return 0, [32]byte{}, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, aErr)
 		}
 		return 0, [32]byte{}, vmerr.InternalError(aErr)
 	}
 	if foundAcct {
 		if crypto.ValidateEd25519PublicKey(acctPK[:]) != nil || types.PubKeyToAddress(acctPK[:]) != targetAddress {
-			return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+			return 0, [32]byte{}, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, chain.ErrCorruptEncoding)
 		}
 		if foundExt && extPK != acctPK {
-			return 0, [32]byte{}, vmerr.ErrAuthUnknownExposure
+			return 0, [32]byte{}, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, chain.ErrCorruptEncoding)
 		}
 		return 1, acctPK, nil
 	}
@@ -374,12 +374,16 @@ func ResolveLegacyEd25519Exposure(
 	}
 	checkSeedCursorPassedTarget := func() error {
 		var rawCursor []byte
+		var hasCursor bool
 		if authCtx != nil {
 			raw, sErr := authCtx.GetStorage([]byte{chain.AuthRegistryPrefixSeedCursor})
 			if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
 				return vmerr.InternalError(sErr)
 			}
-			rawCursor = raw
+			if sErr == nil && raw != nil {
+				rawCursor = raw
+				hasCursor = true
+			}
 		} else {
 			raw, ok, gErr := ms.GetAccountStore(types.AuthRegistryContract).GetStorage([]byte{chain.AuthRegistryPrefixSeedCursor})
 			if gErr != nil {
@@ -387,13 +391,17 @@ func ResolveLegacyEd25519Exposure(
 			}
 			if ok {
 				rawCursor = raw
+				hasCursor = true
 			}
 		}
-		if len(rawCursor) == 0 {
+		if !hasCursor {
 			return nil
 		}
 		cur, decErr := chain.DecodeAuthSeedCursor(rawCursor)
-		if decErr != nil || targetAddress.Cmp(cur.LastSeededAddr) > 0 {
+		if decErr != nil {
+			return fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, decErr)
+		}
+		if targetAddress.Cmp(cur.LastSeededAddr) > 0 {
 			return vmerr.ErrAuthUnknownExposure
 		}
 		return nil
@@ -412,12 +420,18 @@ func ResolveLegacyEd25519Exposure(
 		}
 		if blk.Version >= 2 && blk.HasStoredWitnessCommitment {
 			if wErr := nom.EnsureBlockWitnessRehydrated(blk); wErr != nil {
+				if errors.Is(wErr, nom.ErrCorruptWitnessSidecar) {
+					return out, fmt.Errorf("%w: %w: %w", vmerr.ErrAuthUnknownExposure, chain.ErrCorruptEncoding, wErr)
+				}
 				return out, vmerr.InternalError(wErr)
 			}
 		}
 		rawPK, ok := chain.ExtractMomentumProducerEd25519PK(blk.PublicKey)
-		if !ok || len(rawPK) != crypto.Ed25519PubKeySize || types.PubKeyToAddress(rawPK) != targetAddress {
-			return out, vmerr.ErrAuthUnknownExposure
+		if !ok ||
+			len(rawPK) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(rawPK) != nil ||
+			types.PubKeyToAddress(rawPK) != targetAddress {
+			return out, fmt.Errorf("%w: %w", vmerr.ErrAuthUnknownExposure, chain.ErrCorruptEncoding)
 		}
 		copy(out[:], rawPK)
 		return out, nil
@@ -509,7 +523,7 @@ func PromoteDuePendingRotations(authAS *chain.AccountStore, inclusionHeight uint
 		if gErr != nil {
 			return gErr
 		}
-		if exists && len(raw) > 0 {
+		if exists {
 			rec, dErr := chain.DecodeAuthRecord(raw)
 			if dErr != nil {
 				return dErr
@@ -545,9 +559,12 @@ func RecordExternalEd25519Reveal(authAS *chain.AccountStore, rawPK32 []byte) err
 	if err != nil {
 		return err
 	}
-	if ok && len(existing) == crypto.Ed25519PubKeySize &&
-		crypto.ValidateEd25519PublicKey(existing) == nil &&
-		types.PubKeyToAddress(existing) == addr {
+	if ok {
+		if len(existing) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(existing) != nil ||
+			types.PubKeyToAddress(existing) != addr {
+			return chain.ErrCorruptEncoding
+		}
 		return nil
 	}
 	val := make([]byte, crypto.Ed25519PubKeySize)
@@ -567,9 +584,12 @@ func writePrevalidatedExternalReveal(authAS *chain.AccountStore, entry chain.Ext
 	if err != nil {
 		return err
 	}
-	if ok && len(existing) == crypto.Ed25519PubKeySize &&
-		crypto.ValidateEd25519PublicKey(existing) == nil &&
-		types.PubKeyToAddress(existing) == entry.Address {
+	if ok {
+		if len(existing) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(existing) != nil ||
+			types.PubKeyToAddress(existing) != entry.Address {
+			return chain.ErrCorruptEncoding
+		}
 		return nil
 	}
 	val := make([]byte, crypto.Ed25519PubKeySize)
@@ -721,7 +741,7 @@ func loadAuthRecordFromCtx(ctx abi_common.VmContext, targetAddr types.Address, i
 		}
 		return chain.AuthRecord{}, err
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return chain.AuthRecord{}, nil
 	}
 	rec, err := chain.DecodeAuthRecord(raw)
@@ -1489,22 +1509,29 @@ func (m *RecordExposedEd25519KeyMethod) ReceiveBlock(ctx abi_common.VmContext, s
 	if sErr != nil && !errors.Is(sErr, storage.ErrNotFound) {
 		return nil, vmerr.InternalError(sErr)
 	}
-	if len(existing) == crypto.Ed25519PubKeySize &&
-		crypto.ValidateEd25519PublicKey(existing) == nil &&
-		types.PubKeyToAddress(existing) == addr &&
-		!bytes.Equal(existing, param.EdPub32) {
-		return nil, vmerr.ErrInvalidEDDSAPubKey
+	if sErr == nil && existing != nil {
+		if len(existing) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(existing) != nil ||
+			types.PubKeyToAddress(existing) != addr {
+			return nil, vmerr.InternalError(chain.ErrCorruptEncoding)
+		}
+		if !bytes.Equal(existing, param.EdPub32) {
+			return nil, vmerr.ErrInvalidEDDSAPubKey
+		}
 	}
 	if incMS := abi_common.EffectiveInclusionMomentumStore(ctx); incMS != nil {
 		acctPK, foundAcct, aErr := incMS.GetAccountStore(addr).GetLegacyEd25519PK()
-		if aErr != nil && !errors.Is(aErr, chain.ErrCorruptEncoding) {
+		if aErr != nil {
 			return nil, vmerr.InternalError(aErr)
 		}
-		if foundAcct &&
-			crypto.ValidateEd25519PublicKey(acctPK[:]) == nil &&
-			types.PubKeyToAddress(acctPK[:]) == addr &&
-			!bytes.Equal(acctPK[:], param.EdPub32) {
-			return nil, vmerr.ErrInvalidEDDSAPubKey
+		if foundAcct {
+			if crypto.ValidateEd25519PublicKey(acctPK[:]) != nil ||
+				types.PubKeyToAddress(acctPK[:]) != addr {
+				return nil, vmerr.InternalError(chain.ErrCorruptEncoding)
+			}
+			if !bytes.Equal(acctPK[:], param.EdPub32) {
+				return nil, vmerr.ErrInvalidEDDSAPubKey
+			}
 		}
 	}
 	val := make([]byte, crypto.Ed25519PubKeySize)

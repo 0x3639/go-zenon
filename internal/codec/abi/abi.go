@@ -253,6 +253,77 @@ func (a ABI) UnpackVariable(dst any, name string, data []byte) error {
 	return nil
 }
 
+func (args Arguments) allPureStatic() bool {
+	for _, arg := range args {
+		if !arg.Type.isPureStatic() {
+			return false
+		}
+	}
+	return true
+}
+
+// UnpackExactValues decodes raw ABI-encoded bytes matching args and rejects
+// any non-canonical byte length (including trailing bytes or truncated dynamic
+// tail padding). Static-only schemas are checked in O(1) against headSize()
+// with zero extra allocations; schemas containing dynamic fields verify
+// canonical packed length via UnpackValues + Pack.
+func (args Arguments) UnpackExactValues(data []byte) ([]any, error) {
+	if len(args) == 0 {
+		if len(data) != 0 {
+			return nil, fmt.Errorf("%w: length %d, want 0", ErrInvalidVariableData, len(data))
+		}
+		return nil, nil
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("%w: empty data", ErrInvalidVariableData)
+	}
+	if args.allPureStatic() {
+		hs, err := args.headSize()
+		if err != nil {
+			return nil, err
+		}
+		if len(data) != hs {
+			return nil, fmt.Errorf("%w: length %d, want %d", ErrInvalidVariableData, len(data), hs)
+		}
+		return args.UnpackValues(data)
+	}
+	vals, err := args.UnpackValues(data)
+	if err != nil {
+		return nil, err
+	}
+	repacked, err := args.Pack(vals...)
+	if err != nil {
+		return nil, err
+	}
+	if len(repacked) != len(data) {
+		return nil, fmt.Errorf("%w: length %d, want canonical %d", ErrInvalidVariableData, len(data), len(repacked))
+	}
+	return vals, nil
+}
+
+// UnpackExactVariable unpacks a contract storage variable and rejects any
+// non-canonical byte length (including trailing bytes or truncated dynamic
+// padding). Static-only variables are checked in O(1) against headSize() with
+// zero extra allocations; variables containing dynamic fields verify canonical
+// packed length via UnpackValues + Pack.
+func (a ABI) UnpackExactVariable(dst any, name string, data []byte) error {
+	v, ok := a.Variables[name]
+	if !ok {
+		return fmt.Errorf("%w: %s", ErrVariableNotFound, name)
+	}
+	if len(data) == 0 {
+		return fmt.Errorf("%w: empty data for variable %s", ErrInvalidVariableData, name)
+	}
+	vals, err := v.Inputs.UnpackExactValues(data)
+	if err == nil {
+		err = v.Inputs.copyToDestination(dst, vals)
+	}
+	if err != nil {
+		return fmt.Errorf("%w: variable %s: %w", ErrInvalidVariableData, name, err)
+	}
+	return nil
+}
+
 // HasTrailingBytes implements Quirk 6 (PL-8 / PR #339): unpacks data[4:] using method's
 // inputs, canonically re-packs them, and reports whether len(packed)+4 != len(data).
 func HasTrailingBytes(method *Method, data []byte) (bool, error) {

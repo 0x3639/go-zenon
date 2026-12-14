@@ -418,7 +418,7 @@ func checkHardForkVersionReadiness(
 
 	readySet := make(map[string]bool, len(active))
 	for _, p := range active {
-		pv, ok, err := pillar.GetPillarProtocolVersionFromStore(incMS, p.Name)
+		pv, ok, err := pillar.GetPillarProtocolVersionFromStoreWithParams(incMS, p.Name, params)
 		if err != nil {
 			return vmerr.InternalError(err)
 		}
@@ -499,11 +499,11 @@ func resolveBridgeAdminFromStore(ms *chain.MomentumStore, params *common.Protoco
 	if err != nil {
 		return types.ZeroAddress, vmerr.InternalError(err)
 	}
-	if !ok || len(raw) == 0 {
+	if !ok {
 		return bridge.DefaultBridgeInfo(params).Administrator, nil
 	}
 	bi := &bridge.BridgeInfo{}
-	if err := bridge.ABI().UnpackVariable(bi, "bridgeInfo", raw); err != nil {
+	if err := bridge.ABI().UnpackExactVariable(bi, "bridgeInfo", raw); err != nil {
 		return types.ZeroAddress, vmerr.InternalError(err)
 	}
 	return bi.Administrator, nil

@@ -188,12 +188,15 @@ func isSporkEnforcedInOverlayOrStore(ms *chain.MomentumStore, id types.Hash, hei
 			key[0] = 0x01
 			copy(key[1:], id[:])
 			raw, ok, err := ms.GetAccountStore(types.SporkContract).GetStorage(key[:])
-			if err != nil || !ok {
-				return false, err
+			if err != nil {
+				return false, vmerr.InternalError(err)
+			}
+			if !ok {
+				return false, nil
 			}
 			rec, err := chain.DecodeSporkRecord(raw)
 			if err != nil {
-				return false, err
+				return false, vmerr.InternalError(err)
 			}
 			return chain.IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height), nil
 		}
@@ -252,7 +255,11 @@ func InclusionSporkMaskErr(ctx VmContext, fallback *common.ProtocolParams) (uint
 				return common.NormalizeSporkMask64(raw), nil
 			}
 		}
-		return incMS.SporkMaskAtHeight(incH, p)
+		mask, err := incMS.SporkMaskAtHeight(incH, p)
+		if err != nil {
+			return 0, vmerr.InternalError(err)
+		}
+		return mask, nil
 	}
 
 	// Unit-test mock VmContext fallback (when MomentumStore is nil).
@@ -383,16 +390,17 @@ func EpochTickerFromContext(ctx VmContext) (election.Ticker, error) {
 }
 
 // getStorageRaw reads key from ctx and normalizes absent / storage.ErrNotFound
-// / empty values into (nil, false, nil).
+// values into (nil, false, nil), while preserving present-empty ([]byte{})
+// entries as (raw, true, nil) so typed decoders fail closed on corrupt empty records.
 func getStorageRaw(ctx VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, vmerr.InternalError(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil

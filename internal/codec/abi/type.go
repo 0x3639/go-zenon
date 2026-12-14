@@ -300,6 +300,18 @@ func (t Type) isDynamicElem() bool {
 	return t.T == StringTy || t.T == BytesTy || t.T == SliceTy
 }
 
+// isPureStatic reports whether t's canonical ABI encoding has a fixed byte
+// length equal to t.headBytes() with no dynamic tail or dynamic array payload.
+func (t Type) isPureStatic() bool {
+	if t.requiresLengthPrefix() {
+		return false
+	}
+	if t.T == ArrayTy {
+		return t.Elem != nil && !t.Elem.isDynamicElem()
+	}
+	return true
+}
+
 // headBytes returns the byte footprint of t in a tuple head.
 // For ArrayTy (both static and dynamic elements under Quirk 1), the head contains
 // t.Size 32-byte slots (values for static elements, root-relative offsets for dynamic elements).

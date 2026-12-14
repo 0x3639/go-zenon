@@ -118,7 +118,7 @@ func DecodePillarInfo(data []byte) (PillarInfoRecord, error) {
 	if len(data) == 0 {
 		return PillarInfoRecord{}, fmt.Errorf("%w: empty payload", ErrInvalidPillarRecord)
 	}
-	vals, err := pillarInfoABIArgs().UnpackValues(data)
+	vals, err := pillarInfoABIArgs().UnpackExactValues(data)
 	if err != nil {
 		return PillarInfoRecord{}, fmt.Errorf("%w: %v", ErrInvalidPillarRecord, err)
 	}
@@ -168,7 +168,7 @@ func DecodeDelegationInfo(data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("%w: empty payload", ErrInvalidDelegationRecord)
 	}
-	vals, err := delegationInfoABIArgs().UnpackValues(data)
+	vals, err := delegationInfoABIArgs().UnpackExactValues(data)
 	if err != nil {
 		return "", fmt.Errorf("%w: %v", ErrInvalidDelegationRecord, err)
 	}

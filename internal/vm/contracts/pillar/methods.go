@@ -4,6 +4,8 @@ import (
 	"crypto/mlkem"
 	"crypto/sha3"
 	"encoding/binary"
+	"errors"
+	"github.com/zenon-network/go-zenon/internal/chain"
 	"github.com/zenon-network/go-zenon/internal/codec/abi"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/crypto"
@@ -66,7 +68,7 @@ func NewContractForEra(params *common.ProtocolParams, stateRootActive bool) *Con
 	}
 	if stateRootActive {
 		list = append(list,
-			&SetMaxProtocolVersionMethod{},
+			&SetMaxProtocolVersionMethod{params: p},
 			&SetConsensusKeysMethod{params: p},
 			&TransferStakeAddressMethod{params: p},
 		)
@@ -161,11 +163,10 @@ func (m *RegisterMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.A
 	if err != nil {
 		return nil, err
 	}
-	kInfo := PillarInfoKey(param.Name)
-	if _, exists, err := getRaw(ctx, kInfo[:]); err != nil {
-		return nil, err
-	} else if exists {
+	if _, err := GetPillarInfo(ctx, param.Name); err == nil {
 		return nil, vmerr.ErrNotUnique
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, err
 	}
 	if prevName, exists, err := GetProducingPillarName(ctx, param.ProducerAddress); err != nil {
 		return nil, err
@@ -302,11 +303,10 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		return nil, vmerr.ErrNotEnoughSlots
 	}
 
-	kInfo := PillarInfoKey(param.Name)
-	if _, exists, err := getRaw(ctx, kInfo[:]); err != nil {
-		return nil, vmerr.InternalError(err)
-	} else if exists {
+	if _, err := GetPillarInfo(ctx, param.Name); err == nil {
 		return nil, vmerr.ErrNotUnique
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, vmerr.InternalError(err)
 	}
 	if prevName, exists, err := GetProducingPillarName(ctx, param.ProducerAddress); err != nil {
 		return nil, vmerr.InternalError(err)
@@ -774,7 +774,9 @@ func (m *UndelegateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 
 // SetMaxProtocolVersionMethod implements Pillar.SetMaxProtocolVersion(uint16) (0xc807dc32).
 // Authorized strictly by an active Pillar's current BlockProducingAddress (D-2).
-type SetMaxProtocolVersionMethod struct{}
+type SetMaxProtocolVersionMethod struct {
+	params *common.ProtocolParams
+}
 
 func (*SetMaxProtocolVersionMethod) Name() string      { return "SetMaxProtocolVersion" }
 func (*SetMaxProtocolVersionMethod) Selector() [4]byte { return SelectorSetMaxProtocolVersion }
@@ -845,6 +847,12 @@ func (m *SetMaxProtocolVersionMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 	}
 	curEpoch := ticker.ToEpochClamped(frontier.TimestampUnix)
 
+	params := m.params
+	if ctx.Params() != nil {
+		params = ctx.Params()
+	}
+	reqEpochs := abi_common.ResolveParams(params).HardForkReadinessEpochs()
+
 	prev, hasPrev, err := GetPillarProtocolVersion(ctx, name)
 	if err != nil {
 		return nil, err
@@ -857,18 +865,69 @@ func (m *SetMaxProtocolVersionMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 	if hasPrev && prev != nil {
 		switch {
 		case maxVer == prev.MaxVersion:
-			// Idempotent re-attestation keeps the earlier UpdatedEpoch intact.
+			// Idempotent re-attestation keeps the earlier checkpoints intact.
 			next.UpdatedEpoch = prev.UpdatedEpoch
 			next.PrevVersion = prev.PrevVersion
 			next.PrevUpdatedEpoch = prev.PrevUpdatedEpoch
+			next.History = append([]ProtocolVersionCheckpoint(nil), prev.History...)
 		case maxVer > prev.MaxVersion:
-			// Monotonic version upgrade retains the prior version's readiness baseline.
-			next.PrevVersion = prev.MaxVersion
-			next.PrevUpdatedEpoch = prev.UpdatedEpoch
+			// Reconstruct strictly increasing (Version, UpdatedEpoch) checkpoints,
+			// drop any same-epoch (or synthetic >= curEpoch) entries strictly
+			// dominated by (maxVer, curEpoch), and prune older already-matured
+			// checkpoints strictly dominated by a higher already-matured checkpoint
+			// (< curEpoch - reqEpochs), so BOTH previously earned readiness AND
+			// intermediate-version attestation epochs remain exact (T2-02).
+			pts := make([]ProtocolVersionCheckpoint, 0, len(prev.History)+3)
+			pts = append(pts, prev.History...)
+			if prev.PrevVersion > 0 {
+				pts = append(pts, ProtocolVersionCheckpoint{
+					Version:      prev.PrevVersion,
+					UpdatedEpoch: prev.PrevUpdatedEpoch,
+				})
+			}
+			if prev.MaxVersion > 0 {
+				pts = append(pts, ProtocolVersionCheckpoint{
+					Version:      prev.MaxVersion,
+					UpdatedEpoch: prev.UpdatedEpoch,
+				})
+			}
+			for len(pts) > 0 && pts[len(pts)-1].UpdatedEpoch >= curEpoch {
+				pts = pts[:len(pts)-1]
+			}
+			pts = append(pts, ProtocolVersionCheckpoint{
+				Version:      maxVer,
+				UpdatedEpoch: curEpoch,
+			})
+			if reqEpochs > 0 && curEpoch > reqEpochs {
+				cutoff := curEpoch - reqEpochs
+				lastMatured := -1
+				for i := range pts {
+					if pts[i].UpdatedEpoch < cutoff {
+						lastMatured = i
+					} else {
+						break
+					}
+				}
+				if lastMatured > 0 {
+					pts = pts[lastMatured:]
+				}
+			}
+			top := pts[len(pts)-1]
+			next.MaxVersion = top.Version
+			next.UpdatedEpoch = top.UpdatedEpoch
+			if len(pts) >= 2 {
+				p := pts[len(pts)-2]
+				next.PrevVersion = p.Version
+				next.PrevUpdatedEpoch = p.UpdatedEpoch
+			}
+			if len(pts) >= 3 {
+				next.History = append([]ProtocolVersionCheckpoint(nil), pts[:len(pts)-2]...)
+			}
 		default:
 			// Version downgrade clears any higher prior readiness immediately.
 			next.PrevVersion = 0
 			next.PrevUpdatedEpoch = 0
+			next.History = nil
 		}
 	}
 	if err := SavePillarProtocolVersion(ctx, next); err != nil {
@@ -1149,22 +1208,24 @@ func (m *TransferStakeAddressMethod) ReceiveBlock(ctx abi_common.VmContext, send
 		return nil, vmerr.ErrABUnsupportedAddressClass
 	}
 	if (incMask & common.SporkBitLegacyCryptoSunset) != 0 {
-		if incMS := abi_common.EffectiveInclusionMomentumStore(ctx); incMS != nil {
-			rec, hasRec, rErr := incMS.EffectiveAuthRecordAt(param.NewStakeAddress, abi_common.EffectiveInclusionHeight(ctx))
-			if rErr != nil {
-				return nil, vmerr.InternalError(rErr)
-			}
-			if hasRec && rec.HasActiveKey() {
-				if !crypto.IsPurePQAlg(rec.ActiveAlgId) {
-					return nil, vmerr.ErrABLegacyCryptoDisabled
-				}
-			} else if param.NewStakeAddress[0] == types.UserAddrByte {
-				return nil, vmerr.ErrABLegacyCryptoDisabled
-			} else if cachedWire, hasCached, cErr := incMS.GetAccountStore(param.NewStakeAddress).GetCachedPublicKey(); cErr != nil {
-				return nil, vmerr.InternalError(cErr)
-			} else if hasCached && len(cachedWire) > 0 && !crypto.IsPurePQAlg(cachedWire[0]) {
+		incMS := abi_common.EffectiveInclusionMomentumStore(ctx)
+		if incMS == nil {
+			return nil, vmerr.InternalError(chain.ErrNilStore)
+		}
+		rec, hasRec, rErr := incMS.EffectiveAuthRecordAt(param.NewStakeAddress, abi_common.EffectiveInclusionHeight(ctx))
+		if rErr != nil {
+			return nil, vmerr.InternalError(rErr)
+		}
+		if hasRec && rec.HasActiveKey() {
+			if !crypto.IsPurePQAlg(rec.ActiveAlgId) {
 				return nil, vmerr.ErrABLegacyCryptoDisabled
 			}
+		} else if param.NewStakeAddress[0] == types.UserAddrByte {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		} else if cachedWire, hasCached, cErr := incMS.GetAccountStore(param.NewStakeAddress).GetCachedPublicKey(); cErr != nil {
+			return nil, vmerr.InternalError(cErr)
+		} else if hasCached && len(cachedWire) > 0 && !crypto.IsPurePQAlg(cachedWire[0]) {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
 		}
 	}
 

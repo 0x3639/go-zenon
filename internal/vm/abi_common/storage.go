@@ -147,9 +147,16 @@ func PackTokenBurn() []byte {
 func PackTokenMint(zts types.ZenonTokenStandard, amount common.Uint256, receiveAddr types.Address) ([]byte, error) {
 	packed, err := CommonABI().PackMethod("Mint", zts, amount, receiveAddr)
 	if err != nil {
-		return nil, vmerr.InternalError(err)
+		return nil, wrapInternalErr(err)
 	}
 	return packed, nil
+}
+
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
 }
 
 // -----------------------------------------------------------------------------
@@ -255,8 +262,8 @@ func GetRewardDeposit(ctx VmContext, addr types.Address) (*RewardDeposit, error)
 	if !ok {
 		return dep, nil
 	}
-	if err := CommonABI().UnpackVariable(dep, "rewardDeposit", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(dep, "rewardDeposit", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return dep, nil
 }
@@ -265,16 +272,16 @@ func GetRewardDeposit(ctx VmContext, addr types.Address) (*RewardDeposit, error)
 func SaveRewardDeposit(ctx VmContext, dep *RewardDeposit) error {
 	packed, err := CommonABI().PackVariable("rewardDeposit", dep.Znn, dep.Qsr)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := RewardDepositKey(dep.Address)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteRewardDeposit deletes [0x80] || addr.
 func DeleteRewardDeposit(ctx VmContext, addr types.Address) error {
 	k := RewardDepositKey(addr)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // LastUpdate represents [0x81] -> lastUpdate(uint64 height).
@@ -293,8 +300,8 @@ func GetLastUpdate(ctx VmContext) (*LastUpdate, error) {
 	if !ok {
 		return lu, nil
 	}
-	if err := CommonABI().UnpackVariable(lu, "lastUpdate", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(lu, "lastUpdate", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return lu, nil
 }
@@ -303,10 +310,10 @@ func GetLastUpdate(ctx VmContext) (*LastUpdate, error) {
 func SaveLastUpdate(ctx VmContext, height uint64) error {
 	packed, err := CommonABI().PackVariable("lastUpdate", height)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := LastUpdateKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // QsrDeposit represents [0x82] || addr -> qsrDeposit(uint256 qsr).
@@ -326,8 +333,8 @@ func GetQsrDeposit(ctx VmContext, addr types.Address) (*QsrDeposit, error) {
 	if !ok {
 		return dep, nil
 	}
-	if err := CommonABI().UnpackVariable(dep, "qsrDeposit", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(dep, "qsrDeposit", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return dep, nil
 }
@@ -336,16 +343,16 @@ func GetQsrDeposit(ctx VmContext, addr types.Address) (*QsrDeposit, error) {
 func SaveQsrDeposit(ctx VmContext, addr types.Address, qsr common.Uint256) error {
 	packed, err := CommonABI().PackVariable("qsrDeposit", qsr)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := QsrDepositKey(addr)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteQsrDeposit deletes [0x82] || addr.
 func DeleteQsrDeposit(ctx VmContext, addr types.Address) error {
 	k := QsrDepositKey(addr)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // LastEpochUpdate represents [0x83] -> lastEpochUpdate(int64 lastEpoch).
@@ -365,8 +372,8 @@ func GetLastEpochUpdate(ctx VmContext) (*LastEpochUpdate, error) {
 	if !ok {
 		return le, nil
 	}
-	if err := CommonABI().UnpackVariable(le, "lastEpochUpdate", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(le, "lastEpochUpdate", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return le, nil
 }
@@ -375,10 +382,10 @@ func GetLastEpochUpdate(ctx VmContext) (*LastEpochUpdate, error) {
 func SaveLastEpochUpdate(ctx VmContext, lastEpoch int64) error {
 	packed, err := CommonABI().PackVariable("lastEpochUpdate", lastEpoch)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := LastEpochUpdateKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // RewardDepositHistory represents [0x84] || addr || le_u64(epoch) ->
@@ -401,8 +408,8 @@ func GetRewardDepositHistory(ctx VmContext, addr types.Address, epoch uint64) (*
 	if !ok {
 		return h, nil
 	}
-	if err := CommonABI().UnpackVariable(h, "rewardDepositHistory", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(h, "rewardDepositHistory", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return h, nil
 }
@@ -411,10 +418,10 @@ func GetRewardDepositHistory(ctx VmContext, addr types.Address, epoch uint64) (*
 func SaveRewardDepositHistory(ctx VmContext, h *RewardDepositHistory) error {
 	packed, err := CommonABI().PackVariable("rewardDepositHistory", h.Znn, h.Qsr)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := RewardDepositHistoryKey(h.Address, h.Epoch)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // PillarVote represents [0x85] || id || SHA3_256(name)[0..20] ->
@@ -437,8 +444,8 @@ func GetPillarVote(ctx VmContext, id types.Hash, name string) (*PillarVote, erro
 		return nil, vmerr.ErrDataNonExistent
 	}
 	pv := &PillarVote{}
-	if err := CommonABI().UnpackVariable(pv, "pillarVote", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(pv, "pillarVote", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return pv, nil
 }
@@ -447,16 +454,16 @@ func GetPillarVote(ctx VmContext, id types.Hash, name string) (*PillarVote, erro
 func SavePillarVote(ctx VmContext, v *PillarVote) error {
 	packed, err := CommonABI().PackVariable("pillarVote", v.Id, v.Name, v.Vote)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := PillarVoteKey(v.Id, v.Name)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeletePillarVote deletes [0x85] || id || SHA3_256(name)[0..20].
 func DeletePillarVote(ctx VmContext, id types.Hash, name string) error {
 	k := PillarVoteKey(id, name)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // VotableHash represents [0x86] || id -> votableHash(bool exists).
@@ -476,8 +483,8 @@ func GetVotableHash(ctx VmContext, id types.Hash) (*VotableHash, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	vh := &VotableHash{Id: id}
-	if err := CommonABI().UnpackVariable(vh, "votableHash", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(vh, "votableHash", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return vh, nil
 }
@@ -486,16 +493,16 @@ func GetVotableHash(ctx VmContext, id types.Hash) (*VotableHash, error) {
 func SaveVotableHash(ctx VmContext, id types.Hash) error {
 	packed, err := CommonABI().PackVariable("votableHash", true)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := VotableHashKey(id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteVotableHash deletes [0x86] || id.
 func DeleteVotableHash(ctx VmContext, id types.Hash) error {
 	k := VotableHashKey(id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // TimeChallengeInfo represents [0x87] || SHA3_256(methodName)[32] ->
@@ -518,8 +525,8 @@ func GetTimeChallengeInfo(ctx VmContext, methodName string) (*TimeChallengeInfo,
 		return nil, nil
 	}
 	tc := &TimeChallengeInfo{}
-	if err := CommonABI().UnpackVariable(tc, "timeChallengeInfo", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(tc, "timeChallengeInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return tc, nil
 }
@@ -528,10 +535,10 @@ func GetTimeChallengeInfo(ctx VmContext, methodName string) (*TimeChallengeInfo,
 func SaveTimeChallengeInfo(ctx VmContext, tc *TimeChallengeInfo) error {
 	packed, err := CommonABI().PackVariable("timeChallengeInfo", tc.MethodName, tc.ParamsHash, tc.ChallengeStartHeight)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := TimeChallengeKey(tc.MethodName)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // SecurityInfo represents [0x88] ->
@@ -576,8 +583,8 @@ func GetSecurityInfo(ctx VmContext) (*SecurityInfo, error) {
 		return DefaultSecurityInfo(ctx.Params()), nil
 	}
 	si := &SecurityInfo{}
-	if err := CommonABI().UnpackVariable(si, "securityInfo", raw); err != nil {
-		return nil, err
+	if err := CommonABI().UnpackExactVariable(si, "securityInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	if si.Guardians == nil {
 		si.Guardians = []types.Address{}
@@ -600,8 +607,8 @@ func SaveSecurityInfo(ctx VmContext, si *SecurityInfo) error {
 	}
 	packed, err := CommonABI().PackVariable("securityInfo", guardians, votes, si.AdministratorDelay, si.SoftDelay)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := SecurityInfoKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }

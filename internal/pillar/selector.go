@@ -866,11 +866,20 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		params = common.AlphanetParams()
 	}
 	cfg := params.Config()
+	nextHeight := parentMom.Height + 1
 	isDP := parentMom.Height > 1 && parentStore.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID))
-	incMask, err := sporkMaskAtHeight(parentStore, parentMom.Height+1, params)
+	incMask, err := sporkMaskAtHeight(parentStore, nextHeight, params)
 	if err != nil {
 		return nil, err
 	}
+
+	// Preflight producer signer eligibility at nextHeight before running candidate
+	// selection, AccountPool scans, or MomentumVM execution (T2-01), matching
+	// LegacyDposV1.VerifyMomentumSeal's producer key rules 1-for-1.
+	if err := preflightMomentumProducerSigner(parentStore, signer, nextHeight, incMask); err != nil {
+		return nil, err
+	}
+
 	vars := pow.DefaultPlasmaVariablesForSporkMask(params, incMask)
 	if isDP {
 		vars, err = loadPlasmaVariables(parentStore, params, incMask)
@@ -912,7 +921,6 @@ func (cs *ContentSelector) SelectAndBuildMomentum(ctx context.Context, req Build
 		}
 	}
 
-	nextHeight := parentMom.Height + 1
 	contractReceiveRules := vmerr.ContractReceiveRulesActiveWithParams(params, nextHeight)
 	sup := cs.mvm.Supervisor()
 
@@ -1293,6 +1301,87 @@ func loadPlasmaVariables(ms *chain.MomentumStore, params *common.ProtocolParams,
 		return pow.DefaultPlasmaVariablesForSporkMask(params, sporkMask), nil
 	}
 	return pow.DecodeABI(raw)
+}
+
+// preflightMomentumProducerSigner validates that signer is cryptographically
+// eligible to seal the Momentum at nextHeight under incMask (matching
+// LegacyDposV1.VerifyMomentumSeal's pre-PQ, sunset, AuthRecord-rotated, and
+// unrotated native 0x00 / 0x02 rules before any candidate selection or VM work).
+func preflightMomentumProducerSigner(
+	parentStore *chain.MomentumStore,
+	signer wallet.BlockSigner,
+	nextHeight uint64,
+	incMask uint64,
+) error {
+	signerAddr := signer.SignerAddress()
+	isStateRootAtInc := (incMask & uint64(pow.SporkBitStateRoot)) != 0
+	isPQAtInc := (incMask & uint64(pow.SporkBitPQAccounts)) != 0
+	isSunsetAtInc := (incMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0
+
+	if !isStateRootAtInc || !isPQAtInc {
+		pkV1 := signer.PublicKeyV1()
+		if signer.AlgID() != crypto.AlgEd25519 ||
+			len(pkV1) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(pkV1) != nil ||
+			types.PubKeyToAddress(pkV1) != signerAddr {
+			return engine.ErrMProducerInvalid
+		}
+		return nil
+	}
+
+	if isSunsetAtInc && !crypto.IsPurePQAlg(signer.AlgID()) {
+		return engine.ErrMProducerInvalid
+	}
+
+	effRec, hasAuth, err := parentStore.EffectiveAuthRecordAt(signerAddr, nextHeight)
+	if err != nil {
+		return err
+	}
+	if hasAuth && effRec.HasActiveKey() {
+		if signer.AlgID() == crypto.AlgEd25519 ||
+			signer.AlgID() != effRec.ActiveAlgId ||
+			!bytes.Equal(signer.PublicKeyWire(), effRec.ActivePubKeyWire()) {
+			return engine.ErrMProducerInvalid
+		}
+		return nil
+	}
+
+	switch signerAddr[0] {
+	case types.PQUserAddrByte:
+		pubWire := signer.PublicKeyWire()
+		algID, vErr := crypto.ValidatePublicKeyWire(pubWire)
+		if signer.AlgID() == crypto.AlgEd25519 || vErr != nil || algID == crypto.AlgEd25519 || algID != signer.AlgID() {
+			return engine.ErrMProducerInvalid
+		}
+		cachedWire, hasCached, cErr := parentStore.GetAccountStore(signerAddr).GetCachedPublicKey()
+		if cErr != nil {
+			return cErr
+		}
+		if hasCached {
+			if !bytes.Equal(pubWire, cachedWire) {
+				return engine.ErrMProducerInvalid
+			}
+			return nil
+		}
+		derived, dErr := types.DerivePQAddressFromWire(pubWire)
+		if dErr != nil || derived != signerAddr {
+			return engine.ErrMProducerInvalid
+		}
+		return nil
+
+	case types.UserAddrByte:
+		pkV1 := signer.PublicKeyV1()
+		if signer.AlgID() != crypto.AlgEd25519 ||
+			len(pkV1) != crypto.Ed25519PubKeySize ||
+			crypto.ValidateEd25519PublicKey(pkV1) != nil ||
+			types.PubKeyToAddress(pkV1) != signerAddr {
+			return engine.ErrMProducerInvalid
+		}
+		return nil
+
+	default:
+		return engine.ErrMProducerInvalid
+	}
 }
 
 func sporkMaskAtHeight(ms *chain.MomentumStore, height uint64, params *common.ProtocolParams) (uint64, error) {

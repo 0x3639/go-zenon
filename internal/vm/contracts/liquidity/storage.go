@@ -171,15 +171,22 @@ type LiquidityStakeEntry struct {
 	ExpirationTime int64
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -205,13 +212,13 @@ func GetLiquidityInfo(ctx abi_common.VmContext) (*LiquidityInfo, error) {
 		return DefaultLiquidityInfo(ctx.Params()), nil
 	}
 	var lr liquidityInfoRaw
-	if err := ABI().UnpackVariable(&lr, "liquidityInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(&lr, "liquidityInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	tuples := make([]TokenTuple, len(lr.TokenTuples))
 	for i, tb := range lr.TokenTuples {
-		if err := ABI().UnpackVariable(&tuples[i], "tokenTuple", tb); err != nil {
-			return nil, err
+		if err := ABI().UnpackExactVariable(&tuples[i], "tokenTuple", tb); err != nil {
+			return nil, wrapInternalErr(err)
 		}
 	}
 	return &LiquidityInfo{
@@ -225,7 +232,11 @@ func GetLiquidityInfo(ctx abi_common.VmContext) (*LiquidityInfo, error) {
 
 // EncodeTokenTuple packs a single inner tokenTuple variable.
 func EncodeTokenTuple(t TokenTuple) ([]byte, error) {
-	return ABI().PackVariable("tokenTuple", t.TokenStandard, t.ZnnPercentage, t.QsrPercentage, t.MinAmount)
+	packed, err := ABI().PackVariable("tokenTuple", t.TokenStandard, t.ZnnPercentage, t.QsrPercentage, t.MinAmount)
+	if err != nil {
+		return nil, wrapInternalErr(err)
+	}
+	return packed, nil
 }
 
 // SaveLiquidityInfo encodes and writes [0x01].
@@ -247,10 +258,10 @@ func SaveLiquidityInfo(ctx abi_common.VmContext, li *LiquidityInfo) error {
 		tb,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := LiquidityInfoKey()
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetLiquidityStakeEntry loads [0x02] || stakeAddress || id, returning
@@ -265,8 +276,8 @@ func GetLiquidityStakeEntry(ctx abi_common.VmContext, stakeAddress types.Address
 		return nil, vmerr.ErrDataNonExistent
 	}
 	entry := &LiquidityStakeEntry{StakeAddress: stakeAddress, Id: id}
-	if err := ABI().UnpackVariable(entry, "liquidityStakeEntry", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(entry, "liquidityStakeEntry", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return entry, nil
 }
@@ -283,16 +294,16 @@ func SaveLiquidityStakeEntry(ctx abi_common.VmContext, entry *LiquidityStakeEntr
 		entry.ExpirationTime,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := LiquidityStakeEntryKey(entry.StakeAddress, entry.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteLiquidityStakeEntry deletes [0x02] || stakeAddress || id.
 func DeleteLiquidityStakeEntry(ctx abi_common.VmContext, stakeAddress types.Address, id types.Hash) error {
 	k := LiquidityStakeEntryKey(stakeAddress, id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // ListLiquidityStakeEntries returns all [0x02] stake entries in ascending KV key order.
@@ -310,7 +321,7 @@ func ListLiquidityStakeEntriesByAddress(ctx abi_common.VmContext, addr types.Add
 func listLiquidityStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*LiquidityStakeEntry, error) {
 	it, err := ctx.NewStorageIter(prefix)
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
 	const keyLen = 1 + types.AddressSize + types.HashSize
 	var out []*LiquidityStakeEntry
@@ -324,19 +335,19 @@ func listLiquidityStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte
 		copy(addr[:], k[1:1+types.AddressSize])
 		copy(id[:], k[1+types.AddressSize:])
 		entry := &LiquidityStakeEntry{StakeAddress: addr, Id: id}
-		if decErr := ABI().UnpackVariable(entry, "liquidityStakeEntry", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(entry, "liquidityStakeEntry", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, wrapInternalErr(decErr)
 		}
 		out = append(out, entry)
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, wrapInternalErr(closeErr)
 	}
 	return out, nil
 }

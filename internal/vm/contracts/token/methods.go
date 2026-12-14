@@ -111,11 +111,10 @@ func (m *IssueTokenMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 	}
 
 	zts := types.NewZenonTokenStandard(sendBlock.Hash[:])
-	k := TokenInfoKey(zts)
-	if _, exists, err := getRaw(ctx, k[:]); err != nil {
-		return nil, err
-	} else if exists {
+	if _, err := GetTokenInfo(ctx, zts); err == nil {
 		return nil, vmerr.ErrIDNotUnique
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, err
 	}
 
 	info := &TokenInfo{

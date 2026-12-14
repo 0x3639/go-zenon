@@ -1,6 +1,7 @@
 package sentinel
 
 import (
+	"errors"
 	"github.com/zenon-network/go-zenon/internal/codec/abi"
 	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/nom"
@@ -93,11 +94,10 @@ func (m *RegisterMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.A
 	}
 
 	// Rejects if [0x01] || owner exists EVEN IF REVOKED (spec/06 §5).
-	k := SentinelInfoKey(sendBlock.Address)
-	if _, exists, err := getRaw(ctx, k[:]); err != nil {
-		return nil, err
-	} else if exists {
+	if _, err := GetSentinelInfo(ctx, sendBlock.Address); err == nil {
 		return nil, vmerr.ErrAlreadyRegistered
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, err
 	}
 
 	cfg := abi_common.ResolveParams(params).Config()

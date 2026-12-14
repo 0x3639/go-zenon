@@ -124,15 +124,22 @@ type TokenInfo struct {
 	IsUtility     bool
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -149,8 +156,8 @@ func GetTokenInfo(ctx abi_common.VmContext, zts types.ZenonTokenStandard) (*Toke
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &TokenInfo{TokenStandard: zts}
-	if err := ABI().UnpackVariable(info, "tokenInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "tokenInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return info, nil
 }
@@ -171,10 +178,10 @@ func SaveTokenInfo(ctx abi_common.VmContext, info *TokenInfo) error {
 		info.IsUtility,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := TokenInfoKey(info.TokenStandard)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // -----------------------------------------------------------------------------

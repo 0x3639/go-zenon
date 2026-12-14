@@ -132,7 +132,7 @@ func DecodeSporkRecord(data []byte) (SporkRecord, error) {
 	if len(data) == 0 {
 		return SporkRecord{}, fmt.Errorf("%w: empty payload", ErrInvalidSporkRecord)
 	}
-	vals, err := sporkInfoABIArgs().UnpackValues(data)
+	vals, err := sporkInfoABIArgs().UnpackExactValues(data)
 	if err != nil {
 		return SporkRecord{}, fmt.Errorf("%w: %v", ErrInvalidSporkRecord, err)
 	}
