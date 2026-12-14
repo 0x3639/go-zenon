@@ -134,7 +134,7 @@ func (vm *VM) EnoughPlasma(ctx *AccountVmContext, block *nom.AccountBlock) error
 		}
 		curChainPlasma, err = ctx.GetAccountStore().ChainPlasma()
 		if err != nil {
-			return err
+			return vmerr.InternalError(err)
 		}
 
 		var usedSinceMA common.Uint256
@@ -173,9 +173,18 @@ func (vm *VM) EnoughPlasma(ctx *AccountVmContext, block *nom.AccountBlock) error
 		if overflow {
 			return chain.ErrChainPlasmaOverflow
 		}
-		return ctx.GetAccountStore().SetChainPlasma(nextChainPlasma)
+		if err := ctx.GetAccountStore().SetChainPlasma(nextChainPlasma); err != nil {
+			return vmerr.InternalError(err)
+		}
+		return nil
 	}
-	return ctx.GetAccountStore().AddChainPlasma(0)
+	if err := ctx.GetAccountStore().AddChainPlasma(0); err != nil {
+		if errors.Is(err, chain.ErrChainPlasmaOverflow) {
+			return err
+		}
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 func resolvePlasmaSnapshot(
@@ -203,7 +212,7 @@ func resolvePlasmaSnapshot(
 		}
 		cp, err := ms.GetAccountStore(addr).ChainPlasma()
 		if err != nil {
-			return common.ZeroUint256(), common.ZeroUint256(), err
+			return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(err)
 		}
 		return fq, cp, nil
 	}
@@ -236,11 +245,11 @@ func resolvePlasmaSnapshot(
 			if ccMatch {
 				fq, fErr := ctx.chainCache.GetBeneficiaryFusedQsr(addr, ma.Height)
 				if fErr != nil {
-					return common.ZeroUint256(), common.ZeroUint256(), fErr
+					return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(fErr)
 				}
 				cp, pErr := ctx.chainCache.GetChainPlasma(addr, ma.Height)
 				if pErr != nil {
-					return common.ZeroUint256(), common.ZeroUint256(), pErr
+					return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(pErr)
 				}
 				return fq, cp, nil
 			}
@@ -261,7 +270,7 @@ func resolvePlasmaSnapshot(
 	}
 	cp, err := histMS.GetAccountStore(addr).ChainPlasma()
 	if err != nil {
-		return common.ZeroUint256(), common.ZeroUint256(), err
+		return common.ZeroUint256(), common.ZeroUint256(), vmerr.InternalError(err)
 	}
 	return fq, cp, nil
 }
@@ -325,15 +334,17 @@ func readBeneficiaryFusedQsrFromStore(ms *chain.MomentumStore, beneficiary types
 	}
 	key := plasma.FusedAmountKey(beneficiary)
 	raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(key[:])
-	if err != nil || !ok || len(raw) == 0 {
-		return common.ZeroUint256(), err
+	if err != nil {
+		return common.ZeroUint256(), vmerr.InternalError(err)
 	}
-	if len(raw) == 32 {
-		var b32 [32]byte
-		copy(b32[:], raw)
-		return common.FromBytes32(b32), nil
+	if !ok {
+		return common.ZeroUint256(), nil
 	}
-	return common.FromBytes(raw)
+	var fa plasma.FusedAmount
+	if err := plasma.ABI().UnpackExactVariable(&fa, "fusedAmount", raw); err != nil {
+		return common.ZeroUint256(), vmerr.InternalError(err)
+	}
+	return fa.Amount, nil
 }
 
 func mapPowError(err error) error {
@@ -400,6 +411,9 @@ func (vm *VM) ApplySend(ctx *AccountVmContext, block *nom.AccountBlock) error {
 				abi_common.EffectiveInclusionHeight(ctx),
 				block,
 			); err != nil {
+				if isInternalReceiveErr(err) {
+					return vmerr.InternalError(err)
+				}
 				return err
 			}
 		}
@@ -588,11 +602,12 @@ func checkInclusionSunsetSendRules(ctx *AccountVmContext, block *nom.AccountBloc
 					return vmerr.InternalError(err)
 				}
 				admin := bridge.DefaultBridgeInfo(ctx.Params()).Administrator
-				if ok && len(raw) > 0 {
+				if ok {
 					bi := &bridge.BridgeInfo{}
-					if uErr := bridge.ABI().UnpackVariable(bi, "bridgeInfo", raw); uErr == nil {
-						admin = bi.Administrator
+					if uErr := bridge.ABI().UnpackExactVariable(bi, "bridgeInfo", raw); uErr != nil {
+						return vmerr.InternalError(uErr)
 					}
+					admin = bi.Administrator
 				}
 				if block.Address != admin {
 					return vmerr.ErrABLegacyCryptoDisabled
@@ -649,17 +664,17 @@ func (vm *VM) ApplyReceive(ctx *AccountVmContext, block *nom.AccountBlock) error
 	}
 	ms := ctx.GetMomentumStore()
 	if ms == nil {
-		return chain.ErrNilStore
+		return vmerr.InternalError(chain.ErrNilStore)
 	}
 	sendBlock, err := ms.GetAccountBlockByHash(block.FromBlockHash)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	if sendBlock == nil {
 		return vmerr.ErrABFromBlockMissing
 	}
 	if err := ctx.GetAccountStore().MarkAsReceived(block.FromBlockHash); err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	if err := ctx.AddBalance(sendBlock.TokenStandard, sendBlock.Amount); err != nil {
 		return err
@@ -687,12 +702,12 @@ func (vm *VM) GenerateEmbeddedReceive(
 	targetMA types.HashHeight,
 ) (tx *chain.AccountBlockTransaction, rollbackCause error, fatalErr error) {
 	if ctx == nil || ctx.GetMomentumStore() == nil {
-		return nil, nil, chain.ErrNilStore
+		return nil, nil, vmerr.InternalError(chain.ErrNilStore)
 	}
 	ms := ctx.GetMomentumStore()
 	sendBlock, err := ms.GetAccountBlockByHash(fromBlockHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if sendBlock == nil {
 		return nil, nil, vmerr.ErrABFromBlockMissing
@@ -700,7 +715,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 
 	confHeight, ok, err := ms.GetBlockConfirmationHeight(fromBlockHash)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if !ok {
 		return nil, nil, vmerr.ErrABFromBlockMissing
@@ -718,11 +733,11 @@ func (vm *VM) GenerateEmbeddedReceive(
 			if sel == vmerr.TokenBurnSelector {
 				activeAtSend, err := isSporkActiveAtHeight(ms, confHeight, refundSporkID)
 				if err != nil {
-					return nil, nil, err
+					return nil, nil, vmerr.InternalError(err)
 				}
 				if !activeAtSend {
 					if recH, found, recErr := verifier.EmbeddedRefundRecoveryHeightWithParams(ms, confHeight, ctx.Params()); recErr != nil {
-						return nil, nil, recErr
+						return nil, nil, vmerr.InternalError(recErr)
 					} else if found {
 						maHeight = recH
 					}
@@ -731,12 +746,14 @@ func (vm *VM) GenerateEmbeddedReceive(
 		}
 		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Height == maHeight {
 			maMom = ctx.frontierMomentum
-		} else if fm, fErr := ms.FrontierHeader(); fErr == nil && fm != nil && fm.Height == maHeight {
+		} else if fm, fErr := ms.FrontierHeader(); fErr != nil {
+			return nil, nil, vmerr.InternalError(fErr)
+		} else if fm != nil && fm.Height == maHeight {
 			maMom = fm
 		} else {
 			maMom, err = ms.HeaderByHeight(maHeight)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, vmerr.InternalError(err)
 			}
 			if maMom == nil {
 				return nil, nil, vmerr.ErrABMAMissing
@@ -749,12 +766,14 @@ func (vm *VM) GenerateEmbeddedReceive(
 		}
 		if ctx.frontierMomentum != nil && ctx.frontierMomentum.Identifier() == targetMA {
 			maMom = ctx.frontierMomentum
-		} else if fm, fErr := ms.FrontierHeader(); fErr == nil && fm != nil && fm.Identifier() == targetMA {
+		} else if fm, fErr := ms.FrontierHeader(); fErr != nil {
+			return nil, nil, vmerr.InternalError(fErr)
+		} else if fm != nil && fm.Identifier() == targetMA {
 			maMom = fm
 		} else {
 			maMom, err = ms.HeaderByHeight(targetMA.Height)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, vmerr.InternalError(err)
 			}
 			if maMom == nil || maMom.Hash != targetMA.Hash {
 				return nil, nil, vmerr.ErrABMAMissing
@@ -809,7 +828,7 @@ func (vm *VM) GenerateEmbeddedReceive(
 	mailbox := ms.GetAccountMailbox(ctx.address)
 	frontHdr, err := ctx.GetAccountStore().SequencerPopFront(mailbox)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, vmerr.InternalError(err)
 	}
 	if frontHdr == nil {
 		return nil, nil, vmerr.ErrABSequencerNothing
@@ -973,7 +992,7 @@ func (vm *VM) finalizeEmbedded(
 ) (*chain.AccountBlockTransaction, error) {
 	prevHH, err := ctx.GetAccountStore().Identifier()
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 
 	version, vErr := resolveEmbeddedBlockVersion(ctx)
@@ -1045,6 +1064,12 @@ func isInternalReceiveErr(err error) bool {
 		return false
 	}
 	return vmerr.IsInternalError(err) ||
+		errors.Is(err, chain.ErrCorruptEncoding) ||
+		errors.Is(err, chain.ErrInvalidAuthRecord) ||
+		errors.Is(err, chain.ErrInvalidSporkRecord) ||
+		errors.Is(err, chain.ErrInvalidPillarRecord) ||
+		errors.Is(err, chain.ErrInvalidDelegationRecord) ||
+		errors.Is(err, chain.ErrReadOnly) ||
 		errors.Is(err, chain.ErrMomentumNotFound) ||
 		errors.Is(err, chain.ErrMomentumPoolClosed) ||
 		errors.Is(err, chain.ErrNilStore) ||

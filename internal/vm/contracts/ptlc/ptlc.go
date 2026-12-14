@@ -201,9 +201,9 @@ func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, vmerr.InternalError(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -220,8 +220,8 @@ func GetPtlcInfo(ctx abi_common.VmContext, id types.Hash) (*PtlcInfo, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &PtlcInfo{Id: id}
-	if err := ABI().UnpackVariable(info, "ptlcInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "ptlcInfo", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return info, nil
 }
@@ -239,16 +239,22 @@ func SavePtlcInfo(ctx abi_common.VmContext, info *PtlcInfo) error {
 		info.Destination,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PtlcInfoKey(info.Id)
-	return ctx.SetStorage(k[:], packed)
+	if err := ctx.SetStorage(k[:], packed); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // DeletePtlcInfo deletes [0x01] || id.
 func DeletePtlcInfo(ctx abi_common.VmContext, id types.Hash) error {
 	k := PtlcInfoKey(id)
-	return ctx.DeleteStorage(k[:])
+	if err := ctx.DeleteStorage(k[:]); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // GetPtlcReclaimLock loads [0x02] || id, returning (nil, false, nil) if absent.
@@ -259,8 +265,8 @@ func GetPtlcReclaimLock(ctx abi_common.VmContext, id types.Hash) (*PtlcReclaimLo
 		return nil, false, err
 	}
 	rl := &PtlcReclaimLock{Id: id}
-	if err := ABI().UnpackVariable(rl, "ptlcReclaimLock", raw); err != nil {
-		return nil, false, err
+	if err := ABI().UnpackExactVariable(rl, "ptlcReclaimLock", raw); err != nil {
+		return nil, false, vmerr.InternalError(err)
 	}
 	return rl, true, nil
 }
@@ -269,16 +275,22 @@ func GetPtlcReclaimLock(ctx abi_common.VmContext, id types.Hash) (*PtlcReclaimLo
 func SavePtlcReclaimLock(ctx abi_common.VmContext, rl *PtlcReclaimLock) error {
 	packed, err := ABI().PackVariable("ptlcReclaimLock", rl.PointType, rl.PointLock)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PtlcReclaimLockKey(rl.Id)
-	return ctx.SetStorage(k[:], packed)
+	if err := ctx.SetStorage(k[:], packed); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // DeletePtlcReclaimLock deletes [0x02] || id.
 func DeletePtlcReclaimLock(ctx abi_common.VmContext, id types.Hash) error {
 	k := PtlcReclaimLockKey(id)
-	return ctx.DeleteStorage(k[:])
+	if err := ctx.DeleteStorage(k[:]); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------

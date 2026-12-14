@@ -143,7 +143,7 @@ func TestPQ07StateProofEmbeddedAuthPillarAndPublishV2(t *testing.T) {
 	pik := pillar.PillarInfoKey("AlphaPillar")
 	patch.Put(contractStorageKey(types.PillarContract, pik[:]), piRaw)
 
-	pvRaw, err := pillar.ABI().PackVariable("pillarProtocolVersion", uint16(2), uint64(0), uint16(1), uint64(0))
+	pvRaw, err := pillar.ABI().PackVariable("pillarProtocolVersion", uint16(2), uint64(1), uint16(1), uint64(0))
 	if err != nil {
 		t.Fatalf("pack pillarProtocolVersion: %v", err)
 	}

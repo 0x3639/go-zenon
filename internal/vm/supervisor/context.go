@@ -364,24 +364,38 @@ func (c *AccountVmContext) NewStorageIter(prefix []byte) (storage.KVIterator, er
 	return c.accountStore.NewStorageIter(prefix)
 }
 
-// Balance returns the account's current token balance for zts.
+// Balance returns the account's current token balance for zts, wrapping
+// storage or corrupt-encoding failures in vmerr.InternalError.
 func (c *AccountVmContext) Balance(zts types.ZenonTokenStandard) (common.Uint256, error) {
-	return c.accountStore.GetBalance(zts)
+	bal, err := c.accountStore.GetBalance(zts)
+	if err != nil {
+		return common.Uint256{}, vmerr.InternalError(err)
+	}
+	return bal, nil
 }
 
-// AddBalance credits delta to the account's zts balance (writing exact 32B BE).
+// AddBalance credits delta to the account's zts balance (writing exact 32B BE,
+// preserving deterministic chain.ErrBalanceOverflow while wrapping storage or
+// corrupt-encoding failures in vmerr.InternalError).
 func (c *AccountVmContext) AddBalance(zts types.ZenonTokenStandard, delta common.Uint256) error {
-	return c.accountStore.AddBalance(zts, delta)
+	if err := c.accountStore.AddBalance(zts, delta); err != nil {
+		if errors.Is(err, chain.ErrBalanceOverflow) {
+			return err
+		}
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // SubBalance debits delta from the account's zts balance (writing exact 32B BE,
-// mapping chain.ErrInsufficientBalance to vmerr.ErrInsufficientBalance).
+// mapping chain.ErrInsufficientBalance to vmerr.ErrInsufficientBalance and
+// wrapping storage or corrupt-encoding failures in vmerr.InternalError).
 func (c *AccountVmContext) SubBalance(zts types.ZenonTokenStandard, delta common.Uint256) error {
 	if err := c.accountStore.SubBalance(zts, delta); err != nil {
 		if errors.Is(err, chain.ErrInsufficientBalance) {
 			return vmerr.ErrInsufficientBalance
 		}
-		return err
+		return vmerr.InternalError(err)
 	}
 	return nil
 }

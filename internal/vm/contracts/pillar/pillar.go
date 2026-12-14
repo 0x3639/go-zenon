@@ -37,15 +37,16 @@ const (
 //   - 0x05 pillarEpochHistory uses LITTLE-ENDIAN uint64 epoch + raw unhashed name.
 //   - 0x06 pillarEpochTerms   uses BIG-ENDIAN    uint64 effectiveEpoch + SHA3_256(name).
 const (
-	PrefixPillarInfo            byte = 0x01 // [0x01] || SHA3_256(name)[32] (33B)
-	PrefixProducingPillarName   byte = 0x02 // [0x02] || producingAddr[20] (21B, never deleted)
-	PrefixLegacyPillarEntry     byte = 0x03 // [0x03] || keyIdHash[32] (33B, deleted when 0)
-	PrefixDelegationInfo        byte = 0x04 // [0x04] || backerAddr[20] (21B, deleted on Undelegate)
-	PrefixPillarEpochHistory    byte = 0x05 // [0x05] || le_u64(epoch) || raw_bytes(name)
-	PrefixPillarEpochTerms      byte = 0x06 // [0x06] || SHA3_256(name)[32] || be_u64(effectiveEpoch) (41B)
-	PrefixStakePillarName       byte = 0x07 // [0x07] || stakeAddr[20] (21B, Spork #9+ D-0 uniqueness)
-	PrefixPillarProtocolVersion byte = 0x08 // [0x08] || SHA3_256(name)[32] (33B, Spork #9+ D-2 readiness)
-	PrefixPillarConsensusKeys   byte = 0x09 // [0x09] || SHA3_256(name)[32] (33B, Spork #9+ D-2 Phase 1B keys)
+	PrefixPillarInfo                   byte = 0x01 // [0x01] || SHA3_256(name)[32] (33B)
+	PrefixProducingPillarName          byte = 0x02 // [0x02] || producingAddr[20] (21B, never deleted)
+	PrefixLegacyPillarEntry            byte = 0x03 // [0x03] || keyIdHash[32] (33B, deleted when 0)
+	PrefixDelegationInfo               byte = 0x04 // [0x04] || backerAddr[20] (21B, deleted on Undelegate)
+	PrefixPillarEpochHistory           byte = 0x05 // [0x05] || le_u64(epoch) || raw_bytes(name)
+	PrefixPillarEpochTerms             byte = 0x06 // [0x06] || SHA3_256(name)[32] || be_u64(effectiveEpoch) (41B)
+	PrefixStakePillarName              byte = 0x07 // [0x07] || stakeAddr[20] (21B, Spork #9+ D-0 uniqueness)
+	PrefixPillarProtocolVersion        byte = 0x08 // [0x08] || SHA3_256(name)[32] (33B, Spork #9+ D-2 readiness)
+	PrefixPillarConsensusKeys          byte = 0x09 // [0x09] || SHA3_256(name)[32] (33B, Spork #9+ D-2 Phase 1B keys)
+	PrefixPillarProtocolVersionHistory byte = 0x0a // [0x0a] || SHA3_256(name)[32] (33B, Spork #9+ multi-step readiness history)
 
 	// DomainPillarConsensusKeysV1 is the BoundSigningDigest & PoP domain context for SetConsensusKeys (D-2).
 	DomainPillarConsensusKeysV1 = "zenon-pillar-keys:v1"
@@ -167,6 +168,10 @@ const pillarABISchemaJSON = `[
 		{"name":"prevVersion","type":"uint16"},
 		{"name":"prevUpdatedEpoch","type":"uint64"}
 	]},
+	{"type":"variable","name":"pillarProtocolVersionHistory","inputs":[
+		{"name":"versions","type":"uint16[]"},
+		{"name":"updatedEpochs","type":"uint64[]"}
+	]},
 	{"type":"variable","name":"pillarConsensusKeys","inputs":[
 		{"name":"consensusAlgId","type":"uint8"},
 		{"name":"consensusPubKey","type":"bytes"},
@@ -285,6 +290,15 @@ func PillarConsensusKeysKey(name string) [1 + types.HashSize]byte {
 	return k
 }
 
+// PillarProtocolVersionHistoryKey builds [0x0a] || SHA3_256(name)[32] (33 bytes, Spork #9+ T2-02).
+func PillarProtocolVersionHistoryKey(name string) [1 + types.HashSize]byte {
+	var k [1 + types.HashSize]byte
+	k[0] = PrefixPillarProtocolVersionHistory
+	h := crypto.SHA3256([]byte(name))
+	copy(k[1:], h[:])
+	return k
+}
+
 // -----------------------------------------------------------------------------
 // Typed Storage Records & CRUD Helpers (spec/06 §3.1)
 // -----------------------------------------------------------------------------
@@ -335,22 +349,37 @@ type PillarEpochTerms struct {
 	GiveDelegateRewardPercentage uint8
 }
 
+// ProtocolVersionCheckpoint records one monotonic (Version, UpdatedEpoch)
+// attestation older than PrevVersion when >= 3 non-dominated checkpoints are active.
+type ProtocolVersionCheckpoint struct {
+	Version      uint16
+	UpdatedEpoch uint64
+}
+
+type pillarProtocolVersionHistoryRaw struct {
+	Versions      []uint16
+	UpdatedEpochs []uint64
+}
+
 // PillarProtocolVersion represents [0x08] || SHA3_256(name) ->
-// pillarProtocolVersion(uint16 maxVersion, uint64 updatedEpoch, uint16 prevVersion, uint64 prevUpdatedEpoch).
+// pillarProtocolVersion(uint16 maxVersion, uint64 updatedEpoch, uint16 prevVersion, uint64 prevUpdatedEpoch),
+// optionally accompanied by [0x0a] || SHA3_256(name) -> pillarProtocolVersionHistory
+// whenever >= 3 strictly increasing (version, epoch) checkpoints remain active (T2-02).
 type PillarProtocolVersion struct {
 	Name             string
 	MaxVersion       uint16
 	UpdatedEpoch     uint64
 	PrevVersion      uint16
 	PrevUpdatedEpoch uint64
+	History          []ProtocolVersionCheckpoint
 }
 
 // IsReadyForVersion reports whether this Pillar has continuously advertised a
 // protocol version >= reqVer across at least reqEpochs FULL completed epochs prior
-// to curEpoch (including monotonic upgrades from PrevVersion >= reqVer to an
-// even higher MaxVersion, D-2). Because an attestation lands partway through
-// UpdatedEpoch, reqEpochs full completed epochs [curEpoch-reqEpochs .. curEpoch-1]
-// require curEpoch > reqEpochs and UpdatedEpoch < curEpoch-reqEpochs.
+// to curEpoch (including multi-step monotonic upgrades, D-2 / T2-02). Because an
+// attestation lands partway through UpdatedEpoch, reqEpochs full completed epochs
+// [curEpoch-reqEpochs .. curEpoch-1] require curEpoch > reqEpochs and
+// checkpoint.UpdatedEpoch < curEpoch-reqEpochs.
 func (pv *PillarProtocolVersion) IsReadyForVersion(reqVer uint16, curEpoch, reqEpochs uint64) bool {
 	if pv == nil || reqVer == 0 || pv.MaxVersion < reqVer {
 		return false
@@ -365,7 +394,19 @@ func (pv *PillarProtocolVersion) IsReadyForVersion(reqVer uint16, curEpoch, reqE
 	if pv.UpdatedEpoch < cutoff {
 		return true
 	}
-	return pv.PrevVersion >= reqVer && pv.PrevUpdatedEpoch < cutoff
+	if pv.PrevVersion >= reqVer && pv.PrevUpdatedEpoch < cutoff {
+		return true
+	}
+	for i := len(pv.History) - 1; i >= 0; i-- {
+		h := pv.History[i]
+		if h.Version < reqVer {
+			break
+		}
+		if h.UpdatedEpoch < cutoff {
+			return true
+		}
+	}
+	return false
 }
 
 // PillarConsensusKeys represents [0x09] || SHA3_256(name) ->
@@ -380,15 +421,22 @@ type PillarConsensusKeys struct {
 	TransportMldsa44PubKey []byte
 }
 
+func wrapPillarInternalErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, vmerr.InternalError(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -405,8 +453,8 @@ func GetPillarInfo(ctx abi_common.VmContext, name string) (*PillarInfo, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &PillarInfo{}
-	if err := ABI().UnpackVariable(info, "pillarInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "pillarInfo", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return info, nil
 }
@@ -427,10 +475,10 @@ func SavePillarInfo(ctx abi_common.VmContext, info *PillarInfo) error {
 		info.PillarType,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PillarInfoKey(info.Name)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetProducingPillarName loads [0x02] || producingAddr, returning ("", false, nil) if absent.
@@ -441,8 +489,8 @@ func GetProducingPillarName(ctx abi_common.VmContext, producingAddr types.Addres
 		return "", false, err
 	}
 	var name string
-	if err := ABI().UnpackVariable(&name, "producingPillarName", raw); err != nil {
-		return "", false, err
+	if err := ABI().UnpackExactVariable(&name, "producingPillarName", raw); err != nil {
+		return "", false, vmerr.InternalError(err)
 	}
 	return name, true, nil
 }
@@ -451,10 +499,10 @@ func GetProducingPillarName(ctx abi_common.VmContext, producingAddr types.Addres
 func SaveProducingPillarName(ctx abi_common.VmContext, producingAddr types.Address, name string) error {
 	packed, err := ABI().PackVariable("producingPillarName", name)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := ProducingPillarNameKey(producingAddr)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetLegacyPillarEntry loads [0x03] || keyIdHash, returning (nil, nil) if absent.
@@ -465,8 +513,8 @@ func GetLegacyPillarEntry(ctx abi_common.VmContext, keyIdHash types.Hash) (*Lega
 		return nil, err
 	}
 	entry := &LegacyPillarEntry{KeyIdHash: keyIdHash}
-	if err := ABI().UnpackVariable(entry, "LegacyPillarEntry", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(entry, "LegacyPillarEntry", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return entry, nil
 }
@@ -475,13 +523,13 @@ func GetLegacyPillarEntry(ctx abi_common.VmContext, keyIdHash types.Hash) (*Lega
 func SaveLegacyPillarEntry(ctx abi_common.VmContext, keyIdHash types.Hash, pillarCount uint8) error {
 	k := LegacyPillarEntryKey(keyIdHash)
 	if pillarCount == 0 {
-		return ctx.DeleteStorage(k[:])
+		return wrapPillarInternalErr(ctx.DeleteStorage(k[:]))
 	}
 	packed, err := ABI().PackVariable("LegacyPillarEntry", pillarCount)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // GetDelegationInfo loads [0x04] || backer, returning vmerr.ErrDataNonExistent if absent.
@@ -495,8 +543,8 @@ func GetDelegationInfo(ctx abi_common.VmContext, backer types.Address) (string, 
 		return "", vmerr.ErrDataNonExistent
 	}
 	var name string
-	if err := ABI().UnpackVariable(&name, "delegationInfo", raw); err != nil {
-		return "", err
+	if err := ABI().UnpackExactVariable(&name, "delegationInfo", raw); err != nil {
+		return "", vmerr.InternalError(err)
 	}
 	return name, nil
 }
@@ -505,16 +553,16 @@ func GetDelegationInfo(ctx abi_common.VmContext, backer types.Address) (string, 
 func SaveDelegationInfo(ctx abi_common.VmContext, backer types.Address, name string) error {
 	packed, err := ABI().PackVariable("delegationInfo", name)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := DelegationInfoKey(backer)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteDelegationInfo deletes [0x04] || backer.
 func DeleteDelegationInfo(ctx abi_common.VmContext, backer types.Address) error {
 	k := DelegationInfoKey(backer)
-	return ctx.DeleteStorage(k[:])
+	return wrapPillarInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // GetPillarEpochHistory loads [0x05] || le_u64(epoch) || raw_bytes(name).
@@ -528,8 +576,8 @@ func GetPillarEpochHistory(ctx abi_common.VmContext, epoch uint64, name string) 
 		return nil, vmerr.ErrDataNonExistent
 	}
 	h := &PillarEpochHistory{Name: name, Epoch: epoch}
-	if err := ABI().UnpackVariable(h, "pillarEpochHistory", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(h, "pillarEpochHistory", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return h, nil
 }
@@ -545,9 +593,9 @@ func SavePillarEpochHistory(ctx abi_common.VmContext, h *PillarEpochHistory) err
 		h.Weight,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
-	return ctx.SetStorage(PillarEpochHistoryKey(h.Epoch, h.Name), packed)
+	return wrapPillarInternalErr(ctx.SetStorage(PillarEpochHistoryKey(h.Epoch, h.Name), packed))
 }
 
 // ListPillarEpochTerms returns all [0x06] || SHA3_256(name) || be_u64(eff) records
@@ -556,7 +604,7 @@ func ListPillarEpochTerms(ctx abi_common.VmContext, name string) ([]*PillarEpoch
 	pref := PillarEpochTermsPrefix(name)
 	it, err := ctx.NewStorageIter(pref[:])
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	var out []*PillarEpochTerms
 	for ok := it.First(); ok; ok = it.Next() {
@@ -566,19 +614,19 @@ func ListPillarEpochTerms(ctx abi_common.VmContext, name string) ([]*PillarEpoch
 		}
 		eff := binary.BigEndian.Uint64(k[1+types.HashSize:])
 		rec := &PillarEpochTerms{Name: name, EffectiveEpoch: eff}
-		if decErr := ABI().UnpackVariable(rec, "pillarEpochTerms", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(rec, "pillarEpochTerms", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, vmerr.InternalError(decErr)
 		}
 		out = append(out, rec)
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, vmerr.InternalError(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, vmerr.InternalError(closeErr)
 	}
 	return out, nil
 }
@@ -591,16 +639,16 @@ func SavePillarEpochTerms(ctx abi_common.VmContext, t *PillarEpochTerms) error {
 		t.GiveDelegateRewardPercentage,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PillarEpochTermsKey(t.Name, t.EffectiveEpoch)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeletePillarEpochTerms deletes [0x06] || SHA3_256(name) || be_u64(effectiveEpoch).
 func DeletePillarEpochTerms(ctx abi_common.VmContext, name string, effectiveEpoch uint64) error {
 	k := PillarEpochTermsKey(name, effectiveEpoch)
-	return ctx.DeleteStorage(k[:])
+	return wrapPillarInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // GetStakePillarName loads [0x07] || stakeAddr, returning ("", false, nil) if absent.
@@ -611,8 +659,8 @@ func GetStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address) (stri
 		return "", false, err
 	}
 	var name string
-	if err := ABI().UnpackVariable(&name, "stakePillarName", raw); err != nil {
-		return "", false, err
+	if err := ABI().UnpackExactVariable(&name, "stakePillarName", raw); err != nil {
+		return "", false, vmerr.InternalError(err)
 	}
 	return name, true, nil
 }
@@ -621,10 +669,10 @@ func GetStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address) (stri
 func SaveStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address, name string) error {
 	packed, err := ABI().PackVariable("stakePillarName", name)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := StakePillarNameKey(stakeAddr)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteStakePillarName deletes [0x07] || stakeAddr when present (no-op if absent).
@@ -634,41 +682,153 @@ func DeleteStakePillarName(ctx abi_common.VmContext, stakeAddr types.Address) er
 	if err != nil || !ok {
 		return err
 	}
-	return ctx.DeleteStorage(k[:])
+	return wrapPillarInternalErr(ctx.DeleteStorage(k[:]))
 }
 
-// GetPillarProtocolVersion loads [0x08] || SHA3_256(name), returning (nil, false, nil) if absent.
+func decodeAndValidatePillarProtocolVersion(
+	name string,
+	raw []byte,
+	histRaw []byte,
+	hasHist bool,
+	reqEpochs uint64,
+) (*PillarProtocolVersion, error) {
+	pv := &PillarProtocolVersion{Name: name}
+	if err := ABI().UnpackExactVariable(pv, "pillarProtocolVersion", raw); err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	if pv.MaxVersion == 0 {
+		return nil, vmerr.InternalError(errors.New("pillar: zero maxVersion in stored protocol version"))
+	}
+	if pv.PrevVersion == 0 {
+		if pv.PrevUpdatedEpoch != 0 || hasHist {
+			return nil, vmerr.InternalError(errors.New("pillar: unexpected prevUpdatedEpoch or history when prevVersion is zero"))
+		}
+		return pv, nil
+	}
+	if pv.PrevVersion >= pv.MaxVersion || pv.PrevUpdatedEpoch >= pv.UpdatedEpoch {
+		return nil, vmerr.InternalError(errors.New("pillar: non-monotonic prevVersion/maxVersion in stored protocol version"))
+	}
+	if !hasHist {
+		return pv, nil
+	}
+
+	var hr pillarProtocolVersionHistoryRaw
+	if err := ABI().UnpackExactVariable(&hr, "pillarProtocolVersionHistory", histRaw); err != nil {
+		return nil, vmerr.InternalError(err)
+	}
+	if uint64(len(hr.Versions)) == 0 ||
+		len(hr.Versions) != len(hr.UpdatedEpochs) ||
+		uint64(len(hr.Versions)) > reqEpochs {
+		return nil, vmerr.InternalError(errors.New("pillar: invalid or overlong stored protocol version history"))
+	}
+	out := make([]ProtocolVersionCheckpoint, len(hr.Versions))
+	for i := range hr.Versions {
+		v := hr.Versions[i]
+		e := hr.UpdatedEpochs[i]
+		if v == 0 {
+			return nil, vmerr.InternalError(errors.New("pillar: zero protocol version in history"))
+		}
+		if i > 0 && (v <= out[i-1].Version || e <= out[i-1].UpdatedEpoch) {
+			return nil, vmerr.InternalError(errors.New("pillar: non-monotonic protocol version history"))
+		}
+		out[i] = ProtocolVersionCheckpoint{Version: v, UpdatedEpoch: e}
+	}
+	last := out[len(out)-1]
+	if last.Version >= pv.PrevVersion || last.UpdatedEpoch >= pv.PrevUpdatedEpoch {
+		return nil, vmerr.InternalError(errors.New("pillar: protocol version history out of order with prevVersion"))
+	}
+	if reqEpochs > 0 && pv.UpdatedEpoch > reqEpochs {
+		cutoff := pv.UpdatedEpoch - reqEpochs
+		matured := 0
+		for _, h := range out {
+			if h.UpdatedEpoch < cutoff {
+				matured++
+			}
+		}
+		if pv.PrevUpdatedEpoch < cutoff {
+			matured++
+		}
+		if matured > 1 {
+			return nil, vmerr.InternalError(errors.New("pillar: unpruned matured checkpoints in protocol version history"))
+		}
+	}
+	pv.History = out
+	return pv, nil
+}
+
+// GetPillarProtocolVersion loads [0x08] || SHA3_256(name) (and optional [0x0a] history),
+// returning (nil, false, nil) if absent.
 func GetPillarProtocolVersion(ctx abi_common.VmContext, name string) (*PillarProtocolVersion, bool, error) {
 	k := PillarProtocolVersionKey(name)
 	raw, ok, err := getRaw(ctx, k[:])
-	if err != nil || !ok {
+	if err != nil {
 		return nil, false, err
 	}
-	pv := &PillarProtocolVersion{Name: name}
-	if err := ABI().UnpackVariable(pv, "pillarProtocolVersion", raw); err != nil {
-		return nil, false, err
+	hk := PillarProtocolVersionHistoryKey(name)
+	histRaw, hasHist, histErr := getRaw(ctx, hk[:])
+	if histErr != nil {
+		return nil, false, histErr
+	}
+	if !ok {
+		if hasHist {
+			return nil, false, vmerr.InternalError(errors.New("pillar: orphaned protocol version history record"))
+		}
+		return nil, false, nil
+	}
+	var params *common.ProtocolParams
+	if ctx != nil {
+		params = ctx.Params()
+	}
+	reqEpochs := abi_common.ResolveParams(params).HardForkReadinessEpochs()
+	pv, dErr := decodeAndValidatePillarProtocolVersion(name, raw, histRaw, hasHist, reqEpochs)
+	if dErr != nil {
+		return nil, false, dErr
 	}
 	return pv, true, nil
 }
 
-// GetPillarProtocolVersionFromStore loads [0x08] || SHA3_256(name) from a MomentumStore.
+// GetPillarProtocolVersionFromStore loads [0x08] || SHA3_256(name) (and optional [0x0a] history)
+// from a MomentumStore using AlphanetParams readiness bounds.
 func GetPillarProtocolVersionFromStore(ms *chain.MomentumStore, name string) (*PillarProtocolVersion, bool, error) {
+	return GetPillarProtocolVersionFromStoreWithParams(ms, name, nil)
+}
+
+// GetPillarProtocolVersionFromStoreWithParams loads [0x08] || SHA3_256(name) (and optional [0x0a] history)
+// from a MomentumStore and validates its checkpoint sequence and configured readiness bound against params.
+func GetPillarProtocolVersionFromStoreWithParams(
+	ms *chain.MomentumStore,
+	name string,
+	params *common.ProtocolParams,
+) (*PillarProtocolVersion, bool, error) {
 	if ms == nil {
 		return nil, false, nil
 	}
+	pillarAS := ms.GetAccountStore(types.PillarContract)
 	k := PillarProtocolVersionKey(name)
-	raw, ok, err := ms.GetAccountStore(types.PillarContract).GetStorage(k[:])
-	if err != nil || !ok || len(raw) == 0 {
-		return nil, false, err
+	raw, ok, err := pillarAS.GetStorage(k[:])
+	if err != nil {
+		return nil, false, vmerr.InternalError(err)
 	}
-	pv := &PillarProtocolVersion{Name: name}
-	if err := ABI().UnpackVariable(pv, "pillarProtocolVersion", raw); err != nil {
-		return nil, false, err
+	hk := PillarProtocolVersionHistoryKey(name)
+	histRaw, hasHist, histErr := pillarAS.GetStorage(hk[:])
+	if histErr != nil {
+		return nil, false, vmerr.InternalError(histErr)
+	}
+	if !ok {
+		if hasHist {
+			return nil, false, vmerr.InternalError(errors.New("pillar: orphaned protocol version history record"))
+		}
+		return nil, false, nil
+	}
+	reqEpochs := abi_common.ResolveParams(params).HardForkReadinessEpochs()
+	pv, dErr := decodeAndValidatePillarProtocolVersion(name, raw, histRaw, hasHist, reqEpochs)
+	if dErr != nil {
+		return nil, false, dErr
 	}
 	return pv, true, nil
 }
 
-// SavePillarProtocolVersion writes [0x08] || SHA3_256(pv.Name).
+// SavePillarProtocolVersion writes [0x08] || SHA3_256(pv.Name) (and updates or clears [0x0a] history).
 func SavePillarProtocolVersion(ctx abi_common.VmContext, pv *PillarProtocolVersion) error {
 	packed, err := ABI().PackVariable(
 		"pillarProtocolVersion",
@@ -678,20 +838,59 @@ func SavePillarProtocolVersion(ctx abi_common.VmContext, pv *PillarProtocolVersi
 		pv.PrevUpdatedEpoch,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PillarProtocolVersionKey(pv.Name)
-	return ctx.SetStorage(k[:], packed)
+	if err := wrapPillarInternalErr(ctx.SetStorage(k[:], packed)); err != nil {
+		return err
+	}
+	hk := PillarProtocolVersionHistoryKey(pv.Name)
+	if len(pv.History) == 0 {
+		_, hasHist, err := getRaw(ctx, hk[:])
+		if err != nil {
+			return err
+		}
+		if hasHist {
+			return wrapPillarInternalErr(ctx.DeleteStorage(hk[:]))
+		}
+		return nil
+	}
+	vers := make([]uint16, len(pv.History))
+	epochs := make([]uint64, len(pv.History))
+	for i, h := range pv.History {
+		vers[i] = h.Version
+		epochs[i] = h.UpdatedEpoch
+	}
+	packedHist, err := ABI().PackVariable("pillarProtocolVersionHistory", vers, epochs)
+	if err != nil {
+		return vmerr.InternalError(err)
+	}
+	return wrapPillarInternalErr(ctx.SetStorage(hk[:], packedHist))
 }
 
-// DeletePillarProtocolVersion deletes [0x08] || SHA3_256(name) when present.
+// DeletePillarProtocolVersion deletes [0x08] || SHA3_256(name) and [0x0a] || SHA3_256(name) when present.
 func DeletePillarProtocolVersion(ctx abi_common.VmContext, name string) error {
 	k := PillarProtocolVersionKey(name)
 	_, ok, err := getRaw(ctx, k[:])
-	if err != nil || !ok {
+	if err != nil {
 		return err
 	}
-	return ctx.DeleteStorage(k[:])
+	if ok {
+		if err := wrapPillarInternalErr(ctx.DeleteStorage(k[:])); err != nil {
+			return err
+		}
+	}
+	hk := PillarProtocolVersionHistoryKey(name)
+	_, hasHist, err := getRaw(ctx, hk[:])
+	if err != nil {
+		return err
+	}
+	if hasHist {
+		if err := wrapPillarInternalErr(ctx.DeleteStorage(hk[:])); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // GetPillarConsensusKeys loads [0x09] || SHA3_256(name), returning (nil, false, nil) if absent.
@@ -702,8 +901,8 @@ func GetPillarConsensusKeys(ctx abi_common.VmContext, name string) (*PillarConse
 		return nil, false, err
 	}
 	ck := &PillarConsensusKeys{Name: name}
-	if err := ABI().UnpackVariable(ck, "pillarConsensusKeys", raw); err != nil {
-		return nil, false, err
+	if err := ABI().UnpackExactVariable(ck, "pillarConsensusKeys", raw); err != nil {
+		return nil, false, vmerr.InternalError(err)
 	}
 	return ck, true, nil
 }
@@ -715,12 +914,15 @@ func GetPillarConsensusKeysFromStore(ms *chain.MomentumStore, name string) (*Pil
 	}
 	k := PillarConsensusKeysKey(name)
 	raw, ok, err := ms.GetAccountStore(types.PillarContract).GetStorage(k[:])
-	if err != nil || !ok || len(raw) == 0 {
-		return nil, false, err
+	if err != nil {
+		return nil, false, vmerr.InternalError(err)
+	}
+	if !ok {
+		return nil, false, nil
 	}
 	ck := &PillarConsensusKeys{Name: name}
-	if err := ABI().UnpackVariable(ck, "pillarConsensusKeys", raw); err != nil {
-		return nil, false, err
+	if err := ABI().UnpackExactVariable(ck, "pillarConsensusKeys", raw); err != nil {
+		return nil, false, vmerr.InternalError(err)
 	}
 	return ck, true, nil
 }
@@ -737,10 +939,10 @@ func SavePillarConsensusKeys(ctx abi_common.VmContext, ck *PillarConsensusKeys) 
 		ck.TransportMldsa44PubKey,
 	)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := PillarConsensusKeysKey(ck.Name)
-	return ctx.SetStorage(k[:], packed)
+	return wrapPillarInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeletePillarConsensusKeys deletes [0x09] || SHA3_256(name) when present.
@@ -750,7 +952,7 @@ func DeletePillarConsensusKeys(ctx abi_common.VmContext, name string) error {
 	if err != nil || !ok {
 		return err
 	}
-	return ctx.DeleteStorage(k[:])
+	return wrapPillarInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // ListActivePillars scans [0x01] in ctx and returns all active (RevokeTime == 0)
@@ -758,7 +960,7 @@ func DeletePillarConsensusKeys(ctx abi_common.VmContext, name string) error {
 func ListActivePillars(ctx abi_common.VmContext) ([]*PillarInfo, error) {
 	it, err := ctx.NewStorageIter([]byte{PrefixPillarInfo})
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	var out []*PillarInfo
 	for ok := it.First(); ok; ok = it.Next() {
@@ -766,9 +968,9 @@ func ListActivePillars(ctx abi_common.VmContext) ([]*PillarInfo, error) {
 			continue
 		}
 		info := &PillarInfo{}
-		if decErr := ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(info, "pillarInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, vmerr.InternalError(decErr)
 		}
 		if info.RevokeTime == 0 {
 			out = append(out, info)
@@ -777,10 +979,10 @@ func ListActivePillars(ctx abi_common.VmContext) ([]*PillarInfo, error) {
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, vmerr.InternalError(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, vmerr.InternalError(closeErr)
 	}
 	slices.SortFunc(out, func(a, b *PillarInfo) int {
 		if a.Name < b.Name {
@@ -802,7 +1004,7 @@ func ListActivePillarsFromStore(ms *chain.MomentumStore) ([]*PillarInfo, error) 
 	}
 	it, err := ms.GetAccountStore(types.PillarContract).NewStorageIter([]byte{PrefixPillarInfo})
 	if err != nil {
-		return nil, err
+		return nil, vmerr.InternalError(err)
 	}
 	var out []*PillarInfo
 	for ok := it.First(); ok; ok = it.Next() {
@@ -810,9 +1012,9 @@ func ListActivePillarsFromStore(ms *chain.MomentumStore) ([]*PillarInfo, error) 
 			continue
 		}
 		info := &PillarInfo{}
-		if decErr := ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(info, "pillarInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, vmerr.InternalError(decErr)
 		}
 		if info.RevokeTime == 0 {
 			out = append(out, info)
@@ -821,10 +1023,10 @@ func ListActivePillarsFromStore(ms *chain.MomentumStore) ([]*PillarInfo, error) 
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, vmerr.InternalError(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, vmerr.InternalError(closeErr)
 	}
 	slices.SortFunc(out, func(a, b *PillarInfo) int {
 		if a.Name < b.Name {
@@ -916,7 +1118,7 @@ func GetPillarQsrCost(ctx abi_common.VmContext, params *common.ProtocolParams) (
 	cfg := abi_common.ResolveParams(params).Config()
 	it, err := ctx.NewStorageIter([]byte{PrefixPillarInfo})
 	if err != nil {
-		return common.ZeroUint256(), err
+		return common.ZeroUint256(), vmerr.InternalError(err)
 	}
 	var activeNormal uint64
 	for ok := it.First(); ok; ok = it.Next() {
@@ -924,9 +1126,9 @@ func GetPillarQsrCost(ctx abi_common.VmContext, params *common.ProtocolParams) (
 			continue
 		}
 		var info PillarInfo
-		if decErr := ABI().UnpackVariable(&info, "pillarInfo", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(&info, "pillarInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return common.ZeroUint256(), decErr
+			return common.ZeroUint256(), vmerr.InternalError(decErr)
 		}
 		if info.RevokeTime == 0 && info.PillarType == PillarTypeNormal {
 			activeNormal++
@@ -935,10 +1137,10 @@ func GetPillarQsrCost(ctx abi_common.VmContext, params *common.ProtocolParams) (
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return common.ZeroUint256(), iterErr
+		return common.ZeroUint256(), vmerr.InternalError(iterErr)
 	}
 	if closeErr != nil {
-		return common.ZeroUint256(), closeErr
+		return common.ZeroUint256(), vmerr.InternalError(closeErr)
 	}
 
 	stepTotal, ov1 := cfg.PillarRegisterQsrStepAmount.Mul(common.FromUint64(activeNormal))
@@ -1059,7 +1261,7 @@ func NewContractForEra(params *common.ProtocolParams, stateRootActive bool) *Con
 	}
 	if stateRootActive {
 		list = append(list,
-			&SetMaxProtocolVersionMethod{},
+			&SetMaxProtocolVersionMethod{params: p},
 			&SetConsensusKeysMethod{params: p},
 			&TransferStakeAddressMethod{params: p},
 		)
@@ -1154,11 +1356,10 @@ func (m *RegisterMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom.A
 	if err != nil {
 		return nil, err
 	}
-	kInfo := PillarInfoKey(param.Name)
-	if _, exists, err := getRaw(ctx, kInfo[:]); err != nil {
-		return nil, err
-	} else if exists {
+	if _, err := GetPillarInfo(ctx, param.Name); err == nil {
 		return nil, vmerr.ErrNotUnique
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, err
 	}
 	if prevName, exists, err := GetProducingPillarName(ctx, param.ProducerAddress); err != nil {
 		return nil, err
@@ -1295,11 +1496,10 @@ func (m *RegisterLegacyMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock 
 		return nil, vmerr.ErrNotEnoughSlots
 	}
 
-	kInfo := PillarInfoKey(param.Name)
-	if _, exists, err := getRaw(ctx, kInfo[:]); err != nil {
-		return nil, err
-	} else if exists {
+	if _, err := GetPillarInfo(ctx, param.Name); err == nil {
 		return nil, vmerr.ErrNotUnique
+	} else if !errors.Is(err, vmerr.ErrDataNonExistent) {
+		return nil, err
 	}
 	if prevName, exists, err := GetProducingPillarName(ctx, param.ProducerAddress); err != nil {
 		return nil, err
@@ -1767,7 +1967,9 @@ func (m *UndelegateMethod) ReceiveBlock(ctx abi_common.VmContext, sendBlock *nom
 
 // SetMaxProtocolVersionMethod implements Pillar.SetMaxProtocolVersion(uint16) (0xc807dc32).
 // Authorized strictly by an active Pillar's current BlockProducingAddress (D-2).
-type SetMaxProtocolVersionMethod struct{}
+type SetMaxProtocolVersionMethod struct {
+	params *common.ProtocolParams
+}
 
 func (*SetMaxProtocolVersionMethod) Name() string      { return "SetMaxProtocolVersion" }
 func (*SetMaxProtocolVersionMethod) Selector() [4]byte { return SelectorSetMaxProtocolVersion }
@@ -1838,6 +2040,12 @@ func (m *SetMaxProtocolVersionMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 	}
 	curEpoch := ticker.ToTickUnix(int64(frontier.TimestampUnix))
 
+	params := m.params
+	if ctx.Params() != nil {
+		params = ctx.Params()
+	}
+	reqEpochs := abi_common.ResolveParams(params).HardForkReadinessEpochs()
+
 	prev, hasPrev, err := GetPillarProtocolVersion(ctx, name)
 	if err != nil {
 		return nil, err
@@ -1850,18 +2058,69 @@ func (m *SetMaxProtocolVersionMethod) ReceiveBlock(ctx abi_common.VmContext, sen
 	if hasPrev && prev != nil {
 		switch {
 		case maxVer == prev.MaxVersion:
-			// Idempotent re-attestation keeps the earlier UpdatedEpoch intact.
+			// Idempotent re-attestation keeps the earlier checkpoints intact.
 			next.UpdatedEpoch = prev.UpdatedEpoch
 			next.PrevVersion = prev.PrevVersion
 			next.PrevUpdatedEpoch = prev.PrevUpdatedEpoch
+			next.History = append([]ProtocolVersionCheckpoint(nil), prev.History...)
 		case maxVer > prev.MaxVersion:
-			// Monotonic version upgrade retains the prior version's readiness baseline.
-			next.PrevVersion = prev.MaxVersion
-			next.PrevUpdatedEpoch = prev.UpdatedEpoch
+			// Reconstruct strictly increasing (Version, UpdatedEpoch) checkpoints,
+			// drop any same-epoch (or synthetic >= curEpoch) entries strictly
+			// dominated by (maxVer, curEpoch), and prune older already-matured
+			// checkpoints strictly dominated by a higher already-matured checkpoint
+			// (< curEpoch - reqEpochs), so BOTH previously earned readiness AND
+			// intermediate-version attestation epochs remain exact (T2-02).
+			pts := make([]ProtocolVersionCheckpoint, 0, len(prev.History)+3)
+			pts = append(pts, prev.History...)
+			if prev.PrevVersion > 0 {
+				pts = append(pts, ProtocolVersionCheckpoint{
+					Version:      prev.PrevVersion,
+					UpdatedEpoch: prev.PrevUpdatedEpoch,
+				})
+			}
+			if prev.MaxVersion > 0 {
+				pts = append(pts, ProtocolVersionCheckpoint{
+					Version:      prev.MaxVersion,
+					UpdatedEpoch: prev.UpdatedEpoch,
+				})
+			}
+			for len(pts) > 0 && pts[len(pts)-1].UpdatedEpoch >= curEpoch {
+				pts = pts[:len(pts)-1]
+			}
+			pts = append(pts, ProtocolVersionCheckpoint{
+				Version:      maxVer,
+				UpdatedEpoch: curEpoch,
+			})
+			if reqEpochs > 0 && curEpoch > reqEpochs {
+				cutoff := curEpoch - reqEpochs
+				lastMatured := -1
+				for i := range pts {
+					if pts[i].UpdatedEpoch < cutoff {
+						lastMatured = i
+					} else {
+						break
+					}
+				}
+				if lastMatured > 0 {
+					pts = pts[lastMatured:]
+				}
+			}
+			top := pts[len(pts)-1]
+			next.MaxVersion = top.Version
+			next.UpdatedEpoch = top.UpdatedEpoch
+			if len(pts) >= 2 {
+				p := pts[len(pts)-2]
+				next.PrevVersion = p.Version
+				next.PrevUpdatedEpoch = p.UpdatedEpoch
+			}
+			if len(pts) >= 3 {
+				next.History = append([]ProtocolVersionCheckpoint(nil), pts[:len(pts)-2]...)
+			}
 		default:
 			// Version downgrade clears any higher prior readiness immediately.
 			next.PrevVersion = 0
 			next.PrevUpdatedEpoch = 0
+			next.History = nil
 		}
 	}
 	if err := SavePillarProtocolVersion(ctx, next); err != nil {
@@ -2142,22 +2401,24 @@ func (m *TransferStakeAddressMethod) ReceiveBlock(ctx abi_common.VmContext, send
 		return nil, vmerr.ErrABUnsupportedAddressClass
 	}
 	if (incMask & common.SporkBitLegacyCryptoSunset) != 0 {
-		if incMS := abi_common.EffectiveInclusionMomentumStore(ctx); incMS != nil {
-			rec, hasRec, rErr := incMS.EffectiveAuthRecordAt(param.NewStakeAddress, abi_common.EffectiveInclusionHeight(ctx))
-			if rErr != nil {
-				return nil, vmerr.InternalError(rErr)
-			}
-			if hasRec && rec.HasActiveKey() {
-				if !crypto.IsPurePQAlg(rec.ActiveAlgId) {
-					return nil, vmerr.ErrABLegacyCryptoDisabled
-				}
-			} else if param.NewStakeAddress[0] == types.UserAddrByte {
-				return nil, vmerr.ErrABLegacyCryptoDisabled
-			} else if cachedWire, hasCached, cErr := incMS.GetAccountStore(param.NewStakeAddress).GetCachedPublicKey(); cErr != nil {
-				return nil, vmerr.InternalError(cErr)
-			} else if hasCached && len(cachedWire) > 0 && !crypto.IsPurePQAlg(cachedWire[0]) {
+		incMS := abi_common.EffectiveInclusionMomentumStore(ctx)
+		if incMS == nil {
+			return nil, vmerr.InternalError(chain.ErrNilStore)
+		}
+		rec, hasRec, rErr := incMS.EffectiveAuthRecordAt(param.NewStakeAddress, abi_common.EffectiveInclusionHeight(ctx))
+		if rErr != nil {
+			return nil, vmerr.InternalError(rErr)
+		}
+		if hasRec && rec.HasActiveKey() {
+			if !crypto.IsPurePQAlg(rec.ActiveAlgId) {
 				return nil, vmerr.ErrABLegacyCryptoDisabled
 			}
+		} else if param.NewStakeAddress[0] == types.UserAddrByte {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
+		} else if cachedWire, hasCached, cErr := incMS.GetAccountStore(param.NewStakeAddress).GetCachedPublicKey(); cErr != nil {
+			return nil, vmerr.InternalError(cErr)
+		} else if hasCached && len(cachedWire) > 0 && !crypto.IsPurePQAlg(cachedWire[0]) {
+			return nil, vmerr.ErrABLegacyCryptoDisabled
 		}
 	}
 

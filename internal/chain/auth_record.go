@@ -199,7 +199,7 @@ func DecodeAuthRecord(raw []byte) (AuthRecord, error) {
 		return AuthRecord{}, ErrInvalidAuthRecord
 	}
 	var rec AuthRecord
-	if err := authRecordABIOnce().UnpackVariable(&rec, "authRecord", raw); err != nil {
+	if err := authRecordABIOnce().UnpackExactVariable(&rec, "authRecord", raw); err != nil {
 		return AuthRecord{}, fmt.Errorf("%w: %v", ErrInvalidAuthRecord, err)
 	}
 	if rec.ActivePubKeyHash != types.ZeroHash {
@@ -235,7 +235,7 @@ func (ms *MomentumStore) GetAuthRecord(addr types.Address) (AuthRecord, bool, er
 	}
 	k := AuthRecordStorageKey(addr)
 	raw, ok, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage(k[:])
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return AuthRecord{}, false, err
 	}
 	rec, err := DecodeAuthRecord(raw)
@@ -266,7 +266,7 @@ func (ms *MomentumStore) GetExternalEd25519Reveal(addr types.Address) ([crypto.E
 	}
 	k := AuthExternalRevealStorageKey(addr)
 	raw, ok, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage(k[:])
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return pk, false, err
 	}
 	if len(raw) != crypto.Ed25519PubKeySize {
@@ -322,7 +322,7 @@ func (ms *MomentumStore) GetAuthExternalSeedCursor() (AuthExternalSeedCursor, bo
 		return AuthExternalSeedCursor{}, false, ErrNilStore
 	}
 	raw, ok, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage([]byte{AuthRegistryPrefixSeedCursor})
-	if err != nil || !ok || len(raw) == 0 {
+	if err != nil || !ok {
 		return AuthExternalSeedCursor{}, false, err
 	}
 	c, decErr := DecodeAuthSeedCursor(raw)
@@ -341,20 +341,13 @@ func ReadEffectiveAuthRecordFromReader(r storage.KVReader, addr types.Address, i
 	}
 	key := NomAuthRecordLogicalKey(addr)
 	if view, ok := r.(*storage.FrontierView); ok && view != nil {
-		var (
-			rec      AuthRecord
-			nonEmpty bool
-		)
+		var rec AuthRecord
 		found, err := view.ViewValue(key[:], func(raw []byte) error {
-			if len(raw) == 0 {
-				return nil
-			}
-			nonEmpty = true
 			var decErr error
 			rec, decErr = DecodeAuthRecord(raw)
 			return decErr
 		})
-		if err != nil || !found || !nonEmpty {
+		if err != nil || !found {
 			return AuthRecord{}, false, err
 		}
 		return rec.EffectiveAt(inclusionHeight), true, nil
@@ -368,10 +361,6 @@ func ReadEffectiveAuthRecordFromReader(r storage.KVReader, addr types.Address, i
 			return AuthRecord{}, false, nil
 		}
 		return AuthRecord{}, false, err
-	}
-	if len(raw) == 0 {
-		closeErr := closer.Close()
-		return AuthRecord{}, false, closeErr
 	}
 	rec, decErr := DecodeAuthRecord(raw)
 	closeErr := closer.Close()
@@ -395,17 +384,14 @@ func ReadCachedPublicKeyFromReader(r storage.KVReader, addr types.Address) ([]by
 	if view, ok := r.(*storage.FrontierView); ok && view != nil {
 		var out []byte
 		found, err := view.ViewValue(key[:], func(raw []byte) error {
-			if len(raw) == 0 {
-				return nil
-			}
 			if _, vErr := crypto.ValidatePublicKeyWire(raw); vErr != nil {
-				return vErr
+				return fmt.Errorf("%w: cached public key: %v", ErrCorruptEncoding, vErr)
 			}
 			out = make([]byte, len(raw))
 			copy(out, raw)
 			return nil
 		})
-		if err != nil || !found || len(out) == 0 {
+		if err != nil || !found {
 			return nil, false, err
 		}
 		return out, true, nil
@@ -420,13 +406,9 @@ func ReadCachedPublicKeyFromReader(r storage.KVReader, addr types.Address) ([]by
 		}
 		return nil, false, err
 	}
-	if len(raw) == 0 {
-		_ = closer.Close()
-		return nil, false, nil
-	}
 	if _, vErr := crypto.ValidatePublicKeyWire(raw); vErr != nil {
 		_ = closer.Close()
-		return nil, false, vErr
+		return nil, false, fmt.Errorf("%w: cached public key: %v", ErrCorruptEncoding, vErr)
 	}
 	out := make([]byte, len(raw))
 	copy(out, raw)

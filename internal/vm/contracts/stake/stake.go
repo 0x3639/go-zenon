@@ -87,15 +87,22 @@ type StakeInfo struct {
 	ExpirationTime int64
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -112,8 +119,8 @@ func GetStakeInfo(ctx abi_common.VmContext, stakeAddress types.Address, id types
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &StakeInfo{StakeAddress: stakeAddress, Id: id}
-	if err := ABI().UnpackVariable(info, "stakeInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "stakeInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return info, nil
 }
@@ -129,16 +136,16 @@ func SaveStakeInfo(ctx abi_common.VmContext, info *StakeInfo) error {
 		info.ExpirationTime,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := StakeInfoKey(info.StakeAddress, info.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteStakeInfo deletes [0x01] || stakeAddress || id.
 func DeleteStakeInfo(ctx abi_common.VmContext, stakeAddress types.Address, id types.Hash) error {
 	k := StakeInfoKey(stakeAddress, id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // ListStakeEntries returns all [0x01] || stakeAddress || id records in ascending KV key order.
@@ -156,7 +163,7 @@ func ListStakeEntriesByAddress(ctx abi_common.VmContext, addr types.Address) ([]
 func listStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*StakeInfo, error) {
 	it, err := ctx.NewStorageIter(prefix)
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
 	const keyLen = 1 + types.AddressSize + types.HashSize
 	var out []*StakeInfo
@@ -170,19 +177,19 @@ func listStakeEntriesWithPrefix(ctx abi_common.VmContext, prefix []byte) ([]*Sta
 		copy(addr[:], k[1:1+types.AddressSize])
 		copy(id[:], k[1+types.AddressSize:])
 		info := &StakeInfo{StakeAddress: addr, Id: id}
-		if decErr := ABI().UnpackVariable(info, "stakeInfo", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(info, "stakeInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, wrapInternalErr(decErr)
 		}
 		out = append(out, info)
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, wrapInternalErr(closeErr)
 	}
 	return out, nil
 }

@@ -229,7 +229,7 @@ type pokosTemplate struct {
 
 type pokosRowMeta struct {
 	TmplIdx int
-	Stage uint8 // 1 = Stage1/2 (bool 81..155, zero 156..177), 3 = Stage3 (bool 149..177), 4 = Stage4 (bool 90..155, wordT 156..158, zero 159..177)
+	Stage   uint8 // 1 = Stage1/2 (bool 81..155, zero 156..177), 3 = Stage3 (bool 149..177), 4 = Stage4 (bool 90..155, wordT 156..158, zero 159..177)
 	WinIdx  int16 // 0..50 on dynamic Ed25519 table rows, -1 otherwise
 	AuxIdx  int16 // SHA-512 round 0..79 on opShaComp5, Keccak round 0..23 on opKeccakChiIota, -1 otherwise
 }

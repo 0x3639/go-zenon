@@ -217,15 +217,22 @@ type VoteByProdAddressParam struct {
 	Vote uint8
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -242,8 +249,8 @@ func GetProject(ctx abi_common.VmContext, id types.Hash) (*Project, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	p := &Project{}
-	if err := ABI().UnpackVariable(p, "project", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(p, "project", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return p, nil
 }
@@ -269,17 +276,17 @@ func SaveProject(ctx abi_common.VmContext, p *Project) error {
 		phaseIds,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := ProjectKey(p.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // ListProjects returns all [0x0c] || projectId records in ascending KV key order.
 func ListProjects(ctx abi_common.VmContext) ([]*Project, error) {
 	it, err := ctx.NewStorageIter([]byte{PrefixProject})
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
 	var out []*Project
 	for ok := it.First(); ok; ok = it.Next() {
@@ -287,19 +294,19 @@ func ListProjects(ctx abi_common.VmContext) ([]*Project, error) {
 			continue
 		}
 		p := &Project{}
-		if decErr := ABI().UnpackVariable(p, "project", it.Value()); decErr != nil {
+		if decErr := ABI().UnpackExactVariable(p, "project", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, wrapInternalErr(decErr)
 		}
 		out = append(out, p)
 	}
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, wrapInternalErr(closeErr)
 	}
 	return out, nil
 }
@@ -315,8 +322,8 @@ func GetPhase(ctx abi_common.VmContext, id types.Hash) (*Phase, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	ph := &Phase{}
-	if err := ABI().UnpackVariable(ph, "phase", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(ph, "phase", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return ph, nil
 }
@@ -337,16 +344,16 @@ func SavePhase(ctx abi_common.VmContext, ph *Phase) error {
 		ph.Status,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := PhaseKey(ph.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeletePhase deletes [0x0d] || id.
 func DeletePhase(ctx abi_common.VmContext, id types.Hash) error {
 	k := PhaseKey(id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // -----------------------------------------------------------------------------
@@ -406,7 +413,7 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 	pillarAS := ms.GetAccountStore(types.PillarContract)
 	it, err := pillarAS.NewStorageIter([]byte{pillar.PrefixPillarInfo})
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
 	active := make(map[string]*pillar.PillarInfo)
 	for ok := it.First(); ok; ok = it.Next() {
@@ -414,9 +421,9 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 			continue
 		}
 		info := &pillar.PillarInfo{}
-		if decErr := pillar.ABI().UnpackVariable(info, "pillarInfo", it.Value()); decErr != nil {
+		if decErr := pillar.ABI().UnpackExactVariable(info, "pillarInfo", it.Value()); decErr != nil {
 			_ = it.Close()
-			return nil, decErr
+			return nil, wrapInternalErr(decErr)
 		}
 		if info.IsActive() {
 			active[info.Name] = info
@@ -425,10 +432,10 @@ func listActivePillars(ctx abi_common.VmContext) (map[string]*pillar.PillarInfo,
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return nil, iterErr
+		return nil, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return nil, closeErr
+		return nil, wrapInternalErr(closeErr)
 	}
 	return active, nil
 }
@@ -444,14 +451,14 @@ func findActivePillarByName(ctx abi_common.VmContext, name string, sender types.
 	k := pillar.PillarInfoKey(name)
 	raw, ok, err := pillarAS.GetStorage(k[:])
 	if err != nil {
-		return nil, err
+		return nil, wrapInternalErr(err)
 	}
-	if !ok || len(raw) == 0 {
+	if !ok {
 		return nil, vmerr.ErrForbiddenParam
 	}
 	info := &pillar.PillarInfo{}
-	if err := pillar.ABI().UnpackVariable(info, "pillarInfo", raw); err != nil {
-		return nil, err
+	if err := pillar.ABI().UnpackExactVariable(info, "pillarInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	if !info.IsActive() || info.StakeAddress != sender {
 		return nil, vmerr.ErrForbiddenParam
@@ -488,7 +495,7 @@ func checkAcceleratorVotes(
 	pref := abi_common.PillarVotePrefix(id)
 	it, err := ctx.NewStorageIter(pref[:])
 	if err != nil {
-		return false, err
+		return false, wrapInternalErr(err)
 	}
 	var yes, no, total uint64
 	for ok := it.First(); ok; ok = it.Next() {
@@ -496,9 +503,9 @@ func checkAcceleratorVotes(
 			continue
 		}
 		var pv abi_common.PillarVote
-		if decErr := abi_common.CommonABI().UnpackVariable(&pv, "pillarVote", it.Value()); decErr != nil {
+		if decErr := abi_common.CommonABI().UnpackExactVariable(&pv, "pillarVote", it.Value()); decErr != nil {
 			_ = it.Close()
-			return false, decErr
+			return false, wrapInternalErr(decErr)
 		}
 		if isDP {
 			if _, ok := activePillars[pv.Name]; !ok {
@@ -519,10 +526,10 @@ func checkAcceleratorVotes(
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return false, iterErr
+		return false, wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return false, closeErr
+		return false, wrapInternalErr(closeErr)
 	}
 
 	n := uint64(len(activePillars))
@@ -574,7 +581,7 @@ func deletePillarVotes(ctx abi_common.VmContext, id types.Hash) error {
 	pref := abi_common.PillarVotePrefix(id)
 	it, err := ctx.NewStorageIter(pref[:])
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	var keys [][]byte
 	for ok := it.First(); ok; ok = it.Next() {
@@ -589,14 +596,14 @@ func deletePillarVotes(ctx abi_common.VmContext, id types.Hash) error {
 	iterErr := it.Error()
 	closeErr := it.Close()
 	if iterErr != nil {
-		return iterErr
+		return wrapInternalErr(iterErr)
 	}
 	if closeErr != nil {
-		return closeErr
+		return wrapInternalErr(closeErr)
 	}
 	for _, k := range keys {
 		if err := ctx.DeleteStorage(k); err != nil {
-			return err
+			return wrapInternalErr(err)
 		}
 	}
 	return nil

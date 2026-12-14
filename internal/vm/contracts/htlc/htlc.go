@@ -135,15 +135,22 @@ type UnlockParam struct {
 	Preimage []byte
 }
 
+func wrapInternalErr(err error) error {
+	if err == nil || vmerr.IsInternalError(err) {
+		return err
+	}
+	return vmerr.InternalError(err)
+}
+
 func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 	raw, err := ctx.GetStorage(key)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, wrapInternalErr(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -160,8 +167,8 @@ func GetHtlcInfo(ctx abi_common.VmContext, id types.Hash) (*HtlcInfo, error) {
 		return nil, vmerr.ErrDataNonExistent
 	}
 	info := &HtlcInfo{Id: id}
-	if err := ABI().UnpackVariable(info, "htlcInfo", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(info, "htlcInfo", raw); err != nil {
+		return nil, wrapInternalErr(err)
 	}
 	return info, nil
 }
@@ -180,16 +187,16 @@ func SaveHtlcInfo(ctx abi_common.VmContext, info *HtlcInfo) error {
 		info.HashLock,
 	)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := HtlcInfoKey(info.Id)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // DeleteHtlcInfo deletes [0x01] || id.
 func DeleteHtlcInfo(ctx abi_common.VmContext, id types.Hash) error {
 	k := HtlcInfoKey(id)
-	return ctx.DeleteStorage(k[:])
+	return wrapInternalErr(ctx.DeleteStorage(k[:]))
 }
 
 // GetProxyUnlockStatus loads [0x02] || addr, defaulting to true when absent
@@ -201,8 +208,8 @@ func GetProxyUnlockStatus(ctx abi_common.VmContext, addr types.Address) (bool, e
 		return true, err
 	}
 	var allowed bool
-	if err := ABI().UnpackVariable(&allowed, "htlcProxyUnlockInfo", raw); err != nil {
-		return false, err
+	if err := ABI().UnpackExactVariable(&allowed, "htlcProxyUnlockInfo", raw); err != nil {
+		return false, wrapInternalErr(err)
 	}
 	return allowed, nil
 }
@@ -212,10 +219,10 @@ func GetProxyUnlockStatus(ctx abi_common.VmContext, addr types.Address) (bool, e
 func SaveProxyUnlockStatus(ctx abi_common.VmContext, addr types.Address, allowed bool) error {
 	packed, err := ABI().PackVariable("htlcProxyUnlockInfo", allowed)
 	if err != nil {
-		return err
+		return wrapInternalErr(err)
 	}
 	k := HtlcProxyUnlockKey(addr)
-	return ctx.SetStorage(k[:], packed)
+	return wrapInternalErr(ctx.SetStorage(k[:], packed))
 }
 
 // ComputeHashDigest computes the 32-byte HTLC hash lock digest for hashType

@@ -93,9 +93,9 @@ func getRaw(ctx abi_common.VmContext, key []byte) ([]byte, bool, error) {
 		if errors.Is(err, storage.ErrNotFound) {
 			return nil, false, nil
 		}
-		return nil, false, err
+		return nil, false, vmerr.InternalError(err)
 	}
-	if len(raw) == 0 {
+	if raw == nil {
 		return nil, false, nil
 	}
 	return raw, true, nil
@@ -112,8 +112,8 @@ func GetSwapEntry(ctx abi_common.VmContext, keyIdHash types.Hash) (*SwapEntry, e
 		return nil, vmerr.ErrDataNonExistent
 	}
 	entry := &SwapEntry{KeyIdHash: keyIdHash}
-	if err := ABI().UnpackVariable(entry, "swapEntry", raw); err != nil {
-		return nil, err
+	if err := ABI().UnpackExactVariable(entry, "swapEntry", raw); err != nil {
+		return nil, vmerr.InternalError(err)
 	}
 	return entry, nil
 }
@@ -123,10 +123,13 @@ func GetSwapEntry(ctx abi_common.VmContext, keyIdHash types.Hash) (*SwapEntry, e
 func SaveSwapEntry(ctx abi_common.VmContext, entry *SwapEntry) error {
 	packed, err := ABI().PackVariable("swapEntry", entry.Znn, entry.Qsr)
 	if err != nil {
-		return err
+		return vmerr.InternalError(err)
 	}
 	k := SwapEntryKey(entry.KeyIdHash)
-	return ctx.SetStorage(k[:], packed)
+	if err := ctx.SetStorage(k[:], packed); err != nil {
+		return vmerr.InternalError(err)
+	}
+	return nil
 }
 
 // -----------------------------------------------------------------------------
