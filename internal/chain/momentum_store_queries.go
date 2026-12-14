@@ -86,6 +86,24 @@ func (ms *MomentumStore) FrontierHeader() (*nom.Momentum, error) {
 	return hdr, nil
 }
 
+// FrontierHeaderChecked returns the frontier Momentum header, returning (nil, nil)
+// strictly when ms is empty (Identifier().Height == 0) and failing closed with
+// ErrCorruptEncoding if Identifier().Height > 0 but the frontier header entry is absent.
+func (ms *MomentumStore) FrontierHeaderChecked() (*nom.Momentum, error) {
+	hh, err := ms.Identifier()
+	if err != nil || hh.Height == 0 {
+		return nil, err
+	}
+	hdr, err := ms.FrontierHeader()
+	if err != nil {
+		return nil, err
+	}
+	if hdr == nil {
+		return nil, fmt.Errorf("%w: missing frontier momentum header at height %d", ErrCorruptEncoding, hh.Height)
+	}
+	return hdr, nil
+}
+
 // FrontierParentPrices returns the active Dynamic Plasma (FusionPrice, WorkPrice)
 // supplied by the immediate parent momentum (frontier.Height - 1) when
 // frontier.Height > 1 and parent.Hash == frontier.PreviousHash.

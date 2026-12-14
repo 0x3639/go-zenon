@@ -4,9 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"math/rand/v2"
+	"sync"
+	"sync/atomic"
 	"testing"
 
+	"github.com/zenon-network/go-zenon/internal/chain/cache"
+	"github.com/zenon-network/go-zenon/internal/common"
 	"github.com/zenon-network/go-zenon/internal/nom"
 	"github.com/zenon-network/go-zenon/internal/pow"
 	"github.com/zenon-network/go-zenon/internal/storage"
@@ -1267,5 +1272,297 @@ func TestAccountPoolAdmissionFrontierBindsGraceAndCase2TTLReset(t *testing.T) {
 	_ = commitV2(8, m7.Hash, 1210, nil)
 	if ap.HasUncommittedBlocks(carol) {
 		t.Fatal("stale caller pF wrongly reset carol's headSinceHeight to 6 instead of checking live M6 pF=1210")
+	}
+}
+
+func TestTier4CustomDynamicPlasmaSporkIDRecencyAndAutoEviction(t *testing.T) {
+	customDPID := [32]byte{0xca, 0xfe, 0xba, 0xbe, 0x77}
+	customHtlcID := [32]byte{0xca, 0xfe, 0xba, 0xbe, 0x88}
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.DynamicPlasmaSporkID = customDPID
+		c.ImplementedSporks[5].ID = customDPID
+		c.HtlcSporkID = customHtlcID
+		c.ImplementedSporks[1].ID = customHtlcID
+	})
+	if err != nil {
+		t.Fatalf("custom params: %v", err)
+	}
+
+	vs, err := storage.NewVersionedStore(storage.NewMemEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("NewVersionedStore: %v", err)
+	}
+	cc, err := cache.NewChainCache(storage.NewMemEngine())
+	if err != nil {
+		t.Fatalf("NewChainCache: %v", err)
+	}
+	ap := NewAccountPoolWithConfig(AccountPoolConfig{
+		Stable:                  vs,
+		UncommittedUserBlockTTL: 2,
+	})
+	mp, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:    vs,
+		ChainCache:  cc,
+		AccountPool: ap,
+		SporkIndex:  NewSporkIndexWithImplemented(ImplementedSporksMapFromParams(params)),
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatalf("NewMomentumPool: %v", err)
+	}
+	defer func() {
+		_ = mp.Close()
+		_ = cc.Close()
+		_ = vs.Close()
+	}()
+
+	commitV2 := func(h uint64, prev types.Hash, patch *storage.Patch) *nom.Momentum {
+		if patch == nil {
+			patch = storage.NewPatch()
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			ChangesHash:     patch.PatchHash(),
+			NextFusionPrice: 1000,
+			NextWorkPrice:   1000,
+		}
+		m.Hash = m.ComputeHash()
+		if err := mp.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  patch,
+		}); err != nil {
+			t.Fatalf("commit M%d: %v", h, err)
+		}
+		return m
+	}
+
+	rawDP, err := SporkRecord{ID: types.SporkId(customDPID), Name: "dp", Activated: true, EnforcementHeight: 0}.EncodeABI()
+	if err != nil {
+		t.Fatalf("EncodeABI(dp): %v", err)
+	}
+	p1 := storage.NewPatch()
+	kDP := NomSporkKey(types.SporkId(customDPID))
+	p1.Put(kDP[:], rawDP)
+
+	m1 := commitV2(1, types.ZeroHash, p1)
+	m2 := commitV2(2, m1.Hash, nil)
+
+	// 1. Verify NewAcknowledgementRequirement activates under custom DynamicPlasmaSporkID!
+	ms2, rel2 := mp.GetFrontierMomentumStore()
+	req2, err := NewAcknowledgementRequirement(ms2)
+	rel2()
+	if err != nil {
+		t.Fatalf("NewAcknowledgementRequirement: %v", err)
+	}
+	if !req2.Active() {
+		t.Fatal("expected NewAcknowledgementRequirement.Active() == true under custom DynamicPlasmaSporkID")
+	}
+
+	// 2. Single-commit TTL auto-eviction under custom DynamicPlasmaSporkID (admitted at h=2, TTL=2 -> evicted at h=4).
+	alice := testUserAddr(91)
+	carol := testUserAddr(92)
+	bob := testUserAddr(93)
+	a1 := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 1)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: a1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add a1: %v", err)
+	}
+	m3 := commitV2(3, m2.Hash, nil)
+	if !ap.HasUncommittedBlocks(alice) {
+		t.Fatal("alice evicted prematurely at height 3")
+	}
+	m4 := commitV2(4, m3.Hash, nil)
+	if ap.HasUncommittedBlocks(alice) {
+		t.Fatal("single-commit TTL eviction failed under custom DynamicPlasmaSporkID at height 4")
+	}
+
+	// 3. Stale-acknowledgement recency pruning after a new spork activates at h=5!
+	staleSend := makePricedSendBlock(alice, bob, 1, types.ZeroHash, m2.Identifier(), 21_000, 0, 21_000, 21_000, 2)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: staleSend}, true, 1000, 1000); err != nil {
+		t.Fatalf("add staleSend: %v", err)
+	}
+	rawHtlc, err := SporkRecord{ID: types.SporkId(customHtlcID), Name: "htlc", Activated: true, EnforcementHeight: 5}.EncodeABI()
+	if err != nil {
+		t.Fatalf("EncodeABI(htlc): %v", err)
+	}
+	p5 := storage.NewPatch()
+	kHtlc := NomSporkKey(types.SporkId(customHtlcID))
+	p5.Put(kHtlc[:], rawHtlc)
+	m5 := commitV2(5, m4.Hash, p5)
+	if ap.HasUncommittedBlocks(alice) {
+		t.Fatal("stale-acknowledgement pruning failed under custom DynamicPlasmaSporkID at height 5")
+	}
+
+	// 4. Coalesced-batch TTL auto-eviction under custom DynamicPlasmaSporkID (admitted at h=5, TTL=2 -> evicted at h=7).
+	c1 := makePricedSendBlock(carol, bob, 1, types.ZeroHash, m5.Identifier(), 21_000, 0, 21_000, 21_000, 3)
+	if err := ap.AddAccountBlockTransaction(&AccountBlockTransaction{Block: c1}, true, 1000, 1000); err != nil {
+		t.Fatalf("add c1: %v", err)
+	}
+	mp.AcquireInsert()
+	bc, err := vs.NewBatchCommitter()
+	if err != nil {
+		mp.ReleaseInsert()
+		t.Fatalf("NewBatchCommitter: %v", err)
+	}
+	var items []CoalescedMomentumItem
+	prev := m5.Hash
+	for h := uint64(6); h <= 7; h++ {
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			NextFusionPrice: 1000,
+			NextWorkPrice:   1000,
+		}
+		m.Hash = m.ComputeHash()
+		fp, fpErr := ensureMomentumFrontierPatch(m, storage.NewPatch())
+		if fpErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("ensureMomentumFrontierPatch(%d): %v", h, fpErr)
+		}
+		if stErr := bc.Stage(h, m.Hash, fp); stErr != nil {
+			bc.Abort()
+			mp.ReleaseInsert()
+			t.Fatalf("bc.Stage(%d): %v", h, stErr)
+		}
+		items = append(items, CoalescedMomentumItem{
+			Detailed:  &nom.DetailedMomentum{Momentum: m},
+			FullPatch: fp,
+		})
+		prev = m.Hash
+	}
+	evBatch, err := mp.CommitCoalescedBatch(bc, items)
+	mp.ReleaseInsert()
+	if err != nil {
+		t.Fatalf("CommitCoalescedBatch(6..7): %v", err)
+	}
+	evBatch.Notify()
+	if ap.HasUncommittedBlocks(carol) {
+		t.Fatal("CommitCoalescedBatch TTL eviction failed under custom DynamicPlasmaSporkID at height 7")
+	}
+
+	// 5. Concurrent SyncMaskParams + SporkMaskAtHeight / SporkMaskForFrontierAtHeightWithParams
+	//    atomic-snapshot consistency and historical fallback race check:
+	//    Mutate an activated spork on a shared pre-populated SporkIndex backed by a real
+	//    MomentumPool so height=2 takes the historical fallback branch (s.hasPostActivationEdit == true),
+	//    height=3 exercises current-frontier evaluation, and height=4 exercises next-inclusion
+	//    admission evaluation while concurrent SyncMaskParams swaps maskIDs between params and
+	//    AlphanetParams(). Every SporkMaskAtHeight(_, params) call must return 0x8 (DynamicPlasma).
+	raceVS, err := storage.NewVersionedStore(storage.NewMemEngine(), storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatalf("raceVS: %v", err)
+	}
+	defer func() { _ = raceVS.Close() }()
+	raceCC, err := cache.NewChainCache(storage.NewMemEngine())
+	if err != nil {
+		t.Fatalf("raceCC: %v", err)
+	}
+	defer func() { _ = raceCC.Close() }()
+	raceIdx := NewSporkIndexWithImplemented(ImplementedSporksMapFromParams(params))
+	raceMP, err := NewMomentumPool(MomentumPoolConfig{
+		NomStore:   raceVS,
+		ChainCache: raceCC,
+		SporkIndex: raceIdx,
+		Params:     params,
+	})
+	if err != nil {
+		t.Fatalf("raceMP: %v", err)
+	}
+	defer func() { _ = raceMP.Close() }()
+
+	commitRaceM := func(h uint64, prev types.Hash, patch *storage.Patch) *nom.Momentum {
+		if patch == nil {
+			patch = storage.NewPatch()
+		}
+		m := &nom.Momentum{
+			Version:         2,
+			ChainIdentifier: 1,
+			PreviousHash:    prev,
+			Height:          h,
+			TimestampUnix:   1_700_000_000 + h*10,
+			ChangesHash:     patch.PatchHash(),
+			NextFusionPrice: 1000,
+			NextWorkPrice:   1000,
+		}
+		m.Hash = m.ComputeHash()
+		if err := raceMP.AddMomentumTransaction(&MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: m},
+			Changes:  patch,
+		}); err != nil {
+			t.Fatalf("raceMP commit M%d: %v", h, err)
+		}
+		return m
+	}
+
+	pEdit := storage.NewPatch()
+	rawEdit, _ := SporkRecord{ID: types.SporkId(customDPID), Name: "dp", Activated: true, EnforcementHeight: 2}.EncodeABI()
+	pEdit.Put(kDP[:], rawEdit)
+	rm1 := commitRaceM(1, types.ZeroHash, p1.Clone())
+	rm2 := commitRaceM(2, rm1.Hash, pEdit)
+	rm3 := commitRaceM(3, rm2.Hash, nil)
+	frontier3 := rm3.Identifier()
+
+	ms3, rel3 := raceMP.GetFrontierMomentumStore()
+	defer rel3()
+
+	const wantMask = uint64(common.SporkBitDynamicPlasma)
+	defaultParams := common.AlphanetParams()
+	var (
+		readersWG sync.WaitGroup
+		writersWG sync.WaitGroup
+		stopWrite atomic.Bool
+		errOnce   sync.Once
+		firstErr  string
+	)
+	recordErr := func(msg string) {
+		errOnce.Do(func() {
+			firstErr = msg
+			stopWrite.Store(true)
+		})
+	}
+
+	writersWG.Add(1)
+	go func() {
+		defer writersWG.Done()
+		for !stopWrite.Load() {
+			raceIdx.SyncMaskParams(params)
+			raceIdx.SyncMaskParams(defaultParams)
+		}
+	}()
+
+	for g := 0; g < 4; g++ {
+		readersWG.Add(1)
+		go func(worker int) {
+			defer readersWG.Done()
+			for i := 0; i < 2500 && !stopWrite.Load(); i++ {
+				for _, evalH := range [3]uint64{2, 3, 4} {
+					got, mErr := ms3.SporkMaskAtHeight(evalH, params)
+					if mErr != nil || got != wantMask {
+						recordErr(fmt.Sprintf("worker=%d iter=%d ms3.SporkMaskAtHeight(%d, params) = (%#x, %v), want (%#x, nil)", worker, i, evalH, got, mErr, wantMask))
+						return
+					}
+				}
+				for _, evalH := range [2]uint64{2, 3} {
+					if idxMask, matched := raceIdx.SporkMaskForFrontierAtHeightWithParams(frontier3, evalH, params); matched && idxMask != wantMask {
+						recordErr(fmt.Sprintf("worker=%d iter=%d SporkMaskForFrontierAtHeightWithParams(%d) = (%#x, true), want %#x", worker, i, evalH, idxMask, wantMask))
+						return
+					}
+					_, _ = raceIdx.SporkMaskForFrontierAtHeight(frontier3, evalH)
+				}
+				_ = raceIdx.MaskSporkIDs()
+			}
+		}(g)
+	}
+	readersWG.Wait()
+	stopWrite.Store(true)
+	writersWG.Wait()
+	if firstErr != "" {
+		t.Fatal(firstErr)
 	}
 }

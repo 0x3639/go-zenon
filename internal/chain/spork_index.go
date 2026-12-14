@@ -386,7 +386,7 @@ type sporkHeightHash struct {
 // Lock rank: L6 (leaf). Readers are completely lock-free via atomic.Pointer.
 type SporkIndex struct {
 	implemented map[types.Hash]bool // immutable after construction
-	maskIDs     [11]types.Hash      // immutable 64-bit SporkMask slot IDs after construction
+	maskIDs     [11]types.Hash      // protected by mu; mirrored into immutable sporkSnapshot.maskIDs
 	snap        atomic.Pointer[sporkSnapshot]
 
 	mu                    sync.RWMutex
@@ -500,11 +500,51 @@ func (idx *SporkIndex) MaskSporkIDs() [11]types.Hash {
 	if idx == nil {
 		return defaultMaskSporkIDs()
 	}
-	return idx.maskIDs
+	if s := idx.snap.Load(); s != nil {
+		return s.maskIDs
+	}
+	idx.mu.RLock()
+	ids := idx.maskIDs
+	idx.mu.RUnlock()
+	return ids
+}
+
+// DynamicPlasmaSporkID returns the configured DynamicPlasmaSpork ID for idx
+// (slot 3 of MaskSporkIDs; defaults to types.DynamicPlasmaSpork when idx is nil).
+func (idx *SporkIndex) DynamicPlasmaSporkID() types.SporkId {
+	return types.SporkId(idx.MaskSporkIDs()[3])
+}
+
+// SyncMaskParams aligns idx's 11 SporkMask slot IDs and fast-lookup table with
+// params (no-op when idx or params is nil, or when maskIDs already match).
+func (idx *SporkIndex) SyncMaskParams(params *common.ProtocolParams) {
+	if idx == nil || params == nil {
+		return
+	}
+	want := maskSporkIDsFromParams(params)
+	idx.mu.Lock()
+	defer idx.mu.Unlock()
+	if idx.maskIDs == want {
+		return
+	}
+	idx.maskIDs = want
+	idx.snap.Store(newSporkSnapshot(
+		idx.height,
+		idx.hash,
+		idx.current,
+		idx.activatedAt,
+		idx.fullHistoryKnown,
+		idx.hasPostActivationEdit,
+		idx.hasSporkDelete,
+		idx.maskIDs,
+	))
 }
 
 // MatchesMaskParams reports whether idx's 11 SporkMask slot IDs match params.
 // A nil params indicates no caller override and always matches idx's configured IDs.
+// Callers computing a spork mask against params should use
+// SporkMaskForFrontierAtHeightWithParams so parameter verification and mask
+// evaluation share a single atomic snapshot load.
 func (idx *SporkIndex) MatchesMaskParams(params *common.ProtocolParams) bool {
 	if idx == nil {
 		return false
@@ -512,7 +552,7 @@ func (idx *SporkIndex) MatchesMaskParams(params *common.ProtocolParams) bool {
 	if params == nil {
 		return true
 	}
-	return idx.maskIDs == maskSporkIDsFromParams(params)
+	return idx.MaskSporkIDs() == maskSporkIDsFromParams(params)
 }
 
 // Height returns the highest momentum height currently reflected by idx.
@@ -840,6 +880,23 @@ func (idx *SporkIndex) SporkMaskForFrontier(frontier types.HashHeight) (mask uin
 // evalHeight (requiring each spork to have both landed and reached enforcement
 // by evalHeight when evalHeight < frontier.Height).
 func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, evalHeight uint64) (mask uint64, matched bool) {
+	return idx.SporkMaskForFrontierAtHeightWithParams(frontier, evalHeight, nil)
+}
+
+// SporkMaskForFrontierAtHeightWithParams atomically loads a single snapshot of
+// idx, verifies that its 11 SporkMask slot IDs match params (when params != nil)
+// and that idx's state matches frontier (Height, Hash), and computes the
+// canonical 64-bit variant mask as of evalHeight from that exact snapshot
+// (or from historical state evaluated against the verified mask IDs).
+//
+// Returning (0, false) on any frontier or params mismatch lets callers such as
+// MomentumStore.SporkMaskAtHeight fall back to explicit per-ID evaluation with
+// zero TOCTOU window against concurrent SyncMaskParams snapshot swaps.
+func (idx *SporkIndex) SporkMaskForFrontierAtHeightWithParams(
+	frontier types.HashHeight,
+	evalHeight uint64,
+	params *common.ProtocolParams,
+) (mask uint64, matched bool) {
 	if idx == nil || frontier.Height == 0 || frontier.Hash == types.ZeroHash {
 		return 0, false
 	}
@@ -847,6 +904,12 @@ func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, e
 		return 0, true
 	}
 	s := idx.snap.Load()
+	if s == nil {
+		return 0, false
+	}
+	if params != nil && s.maskIDs != maskSporkIDsFromParams(params) {
+		return 0, false
+	}
 	if s.height == frontier.Height && s.hash != types.ZeroHash && s.hash == frontier.Hash {
 		if evalHeight >= frontier.Height {
 			return s.maskAt(evalHeight), true
@@ -856,7 +919,7 @@ func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, e
 		}
 	}
 	if evalHeight < frontier.Height {
-		ids := idx.maskIDs
+		ids := s.maskIDs
 		var vals [11]bool
 		for i, id := range ids {
 			act, ok := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, id)

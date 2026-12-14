@@ -106,6 +106,11 @@ func SignAuthPop(newKey *wallet.PQKeyPair, in AuthPopInput) ([]byte, []byte, [32
 // SignUpgradeHybridPop constructs the pure ML-DSA-44 (0x01) proof-of-possession
 // signature for AuthRegistry.UpgradeHybridToPureMLDSA44 (OpUpgradeHybrid = 0x04)
 // from an existing 0x81 AlgHybridEdMLDSA44 PQKeyPair.
+//
+// Ownership note: wrapped.Zeroize() clears only the temporary wrapper's pointer
+// reference and zeroized flag without mutating hybridKey's Ed25519 buffer or
+// stdlib *mldsa.PrivateKey handle, leaving hybridKey intact to sign the outer
+// AccountBlock until the caller calls hybridKey.Zeroize().
 func SignUpgradeHybridPop(hybridKey *wallet.PQKeyPair, in AuthPopInput) ([]byte, [32]byte, error) {
 	var zero [32]byte
 	if hybridKey == nil || !hybridKey.Valid() || hybridKey.AlgID() != crypto.AlgHybridEdMLDSA44 {
@@ -117,8 +122,10 @@ func SignUpgradeHybridPop(hybridKey *wallet.PQKeyPair, in AuthPopInput) ([]byte,
 	}
 	wrapped, err := wallet.NewPQKeyPair(pureMLDSA)
 	if err != nil {
+		pureMLDSA.Zeroize()
 		return nil, zero, err
 	}
+	defer wrapped.Zeroize()
 	in.OpByte = OpUpgradeHybrid
 	_, sigWire, digest, err := SignAuthPop(wrapped, in)
 	if err != nil {
@@ -140,14 +147,15 @@ func ExtractEd25519Seed(kp *wallet.KeyPair) ([32]byte, error) {
 
 // RescueRequest specifies the public chain & account parameters for R_PoKoS rescue.
 type RescueRequest struct {
-	ChainIdentifier     uint64
-	GenesisMomentumHash types.Hash
-	TargetAddress       types.Address // optional; derived from edSeed32 when ZeroAddress
-	SenderAddress       types.Address // PQ relayer / sender account submitting RescueWithPoKoS
-	SenderHeight        uint64        // next AccountBlock height (>= 1) of SenderAddress
-	HasExposedPK        uint8         // 0x00 (UNEXPOSED) or 0x01 (EXPOSED), per embedded.auth.getExposureStatus
-	ExpectedPubKeyA     [32]byte      // [32]byte{0} when HasExposedPK == 0; exact 32B Ed25519 PK when 1
-	SunsetActive        bool          // true when LegacyCryptoSunsetSpork is active (forbids 0x81)
+	ChainIdentifier       uint64
+	GenesisMomentumHash   types.Hash
+	TargetAddress         types.Address // optional; derived from edSeed32 when ZeroAddress
+	SenderAddress         types.Address // PQ relayer / sender account submitting RescueWithPoKoS
+	SenderHeight          uint64        // next AccountBlock height (>= 1) of SenderAddress
+	ExpectedRotationNonce uint64        // current AuthRecord.RotationNonce of TargetAddress (0 when unrecorded)
+	HasExposedPK          uint8         // 0x00 (UNEXPOSED) or 0x01 (EXPOSED), per embedded.auth.getExposureStatus
+	ExpectedPubKeyA       [32]byte      // [32]byte{0} when HasExposedPK == 0; exact 32B Ed25519 PK when 1
+	SunsetActive          bool          // true when LegacyCryptoSunsetSpork is active (forbids 0x81)
 }
 
 // RescueBundle holds the ABI arguments and AccountBlock v2 ProofWitness produced
@@ -222,7 +230,7 @@ func BuildPoKoSRescue(edSeed32 [32]byte, newKey *wallet.PQKeyPair, req RescueReq
 		TargetAddress:         targetAddr,
 		SenderAddress:         req.SenderAddress,
 		SenderHeight:          req.SenderHeight,
-		ExpectedRotationNonce: 0,
+		ExpectedRotationNonce: req.ExpectedRotationNonce,
 		PrevActivePubKeyHash:  types.ZeroHash,
 	})
 	if err != nil {

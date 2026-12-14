@@ -121,7 +121,19 @@ func (api *plasmaAPI) get(_ context.Context, raw json.RawMessage) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	isDP := ms.IsSporkActive(types.DynamicPlasmaSpork)
+	frontier, err := ms.FrontierHeaderChecked()
+	if err != nil {
+		return nil, err
+	}
+	var ackHeight uint64
+	if frontier != nil {
+		ackHeight = frontier.Height
+	}
+	sporkMask, err := ms.SporkMaskAtHeight(ackHeight, api.b.params())
+	if err != nil {
+		return nil, err
+	}
+	isDP := (sporkMask & uint64(pow.SporkBitDynamicPlasma)) != 0
 	fusedQsr, err := plasma.GetFusedAmount(vctx, addr)
 	if err != nil {
 		return nil, err
@@ -161,9 +173,13 @@ func (api *plasmaAPI) getEntriesByAddress(ctx context.Context, raw json.RawMessa
 	if err != nil {
 		return nil, err
 	}
+	frontier, err := ms.FrontierHeaderChecked()
+	if err != nil {
+		return nil, err
+	}
 	var frontierH uint64
-	if f := vctx.FrontierMomentum(); f != nil {
-		frontierH = f.Height
+	if frontier != nil {
+		frontierH = frontier.Height
 	}
 
 	prefix := plasma.FusionInfoOwnerPrefix(addr)
@@ -265,6 +281,11 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 		return nil, err
 	}
 
+	frontier, err := ms.FrontierHeaderChecked()
+	if err != nil {
+		return nil, err
+	}
+
 	probe := &nom.AccountBlock{
 		Version:      req.Version,
 		Address:      addr,
@@ -275,36 +296,82 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 		Signature:    []byte(req.Signature),
 		ProofWitness: []byte(req.ProofWitness),
 	}
-	if probe.Version >= 2 && len(probe.Signature) == 0 {
+	isV2SignedUserProbe := probe.Version >= 2 &&
+		!types.IsEmbeddedAddress(addr) &&
+		probe.BlockType != nom.BlockTypeGenesisReceive &&
+		probe.BlockType != nom.BlockTypeContractSend
+	if isV2SignedUserProbe && (len(probe.PublicKey) == 0 || len(probe.Signature) == 0) {
 		var (
-			algID   uint8
-			haveAlg bool
+			algID            uint8
+			haveAlg          bool
+			keyCachedOnChain bool
+			onChainAlgID     uint8
 		)
-		if len(probe.PublicKey) > 0 {
-			algID = probe.PublicKey[0]
-			haveAlg = true
-		} else if addr != types.ZeroAddress {
-			var nextIncH uint64 = 2
-			if f := vctx.FrontierMomentum(); f != nil && f.Height >= 1 {
-				nextIncH = f.Height + 1
+		if addr != types.ZeroAddress && len(probe.PublicKey) == 0 {
+			var nextIncH uint64 = 1
+			if frontier != nil && frontier.Height >= 1 {
+				nextIncH = frontier.Height + 1
 			}
-			if effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH); rErr == nil && hasAuth && effRec.HasActiveKey() {
-				algID = effRec.ActiveAlgId
-				haveAlg = true
-			} else if cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
-				algID = cachedPK[0]
-				haveAlg = true
-			} else if api.b != nil && api.b.AccountPool != nil {
-				if frontAS, relAS := api.b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
-					if cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
-						algID = cachedPK[0]
-						haveAlg = true
+			effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH)
+			if rErr != nil {
+				return nil, rErr
+			}
+			if hasAuth && effRec.HasActiveKey() {
+				keyCachedOnChain = true
+				onChainAlgID = effRec.ActiveAlgId
+			} else {
+				cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey()
+				if cErr != nil {
+					return nil, cErr
+				}
+				if hasCached && len(cachedPK) > 0 {
+					keyCachedOnChain = true
+					onChainAlgID = cachedPK[0]
+				} else if api.b != nil && api.b.AccountPool != nil {
+					if frontAS, relAS := api.b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
+						cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey()
+						relAS()
+						if cErr != nil {
+							return nil, cErr
+						}
+						if hasCached && len(cachedPK) > 0 {
+							keyCachedOnChain = true
+							onChainAlgID = cachedPK[0]
+						}
 					}
-					relAS()
 				}
 			}
 		}
-		if haveAlg {
+
+		if len(probe.PublicKey) > 0 {
+			algID = probe.PublicKey[0]
+			haveAlg = true
+		} else if len(probe.Signature) > 0 {
+			algID = probe.Signature[0]
+			haveAlg = true
+		} else if keyCachedOnChain {
+			algID = onChainAlgID
+			haveAlg = true
+		} else if addr != types.ZeroAddress && addr[0] == types.UserAddrByte {
+			algID = crypto.AlgEd25519
+			haveAlg = true
+		}
+
+		// First-reveal user blocks (no active AuthRecord and no cached [0x09] public key)
+		// must carry a full wire PublicKey on chain regardless of whether Signature was
+		// already supplied in the quote request.
+		if len(probe.PublicKey) == 0 && !keyCachedOnChain && addr != types.ZeroAddress && haveAlg {
+			if (addr[0] == types.UserAddrByte && algID != crypto.AlgEd25519) ||
+				(types.IsPQUserAddress(addr) && algID == crypto.AlgEd25519) {
+				return nil, toRPCError(nom.ErrInvalidAccountBlockWitnessCaps)
+			}
+			if wantPKLen, ok := crypto.ExpectedWirePubKeySize(algID); ok {
+				dummyPK := make([]byte, wantPKLen)
+				dummyPK[0] = algID
+				probe.PublicKey = dummyPK
+			}
+		}
+		if len(probe.Signature) == 0 && haveAlg {
 			if wantSigLen, ok := crypto.ExpectedWireSigSize(algID); ok {
 				dummySig := make([]byte, wantSigLen)
 				dummySig[0] = algID
@@ -312,14 +379,23 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 			}
 		}
 	}
-	basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, ms.SporkMask())
+	// Evaluate acknowledged-height sporkMask at ms's frontier height (matching
+	// Supervisor's MomentumAcknowledged.Height VM/plasma evaluation).
+	var ackHeight uint64
+	if frontier != nil {
+		ackHeight = frontier.Height
+	}
+	sporkMask, err := ms.SporkMaskAtHeight(ackHeight, api.b.params())
+	if err != nil {
+		return nil, err
+	}
+	basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, sporkMask)
 	if err != nil {
 		return nil, toRPCError(err)
 	}
 	cfg := api.b.params().Config()
-	sporkEnforced := ms.IsSporkActive(types.Hash(cfg.DynamicPlasmaSporkID))
-	f := vctx.FrontierMomentum()
-	dynamicPlasmaActive := sporkEnforced && f != nil && f.Version >= cfg.MomentumVersionV2
+	sporkEnforced := (sporkMask & uint64(pow.SporkBitDynamicPlasma)) != 0
+	dynamicPlasmaActive := sporkEnforced && frontier != nil && frontier.Version >= cfg.MomentumVersionV2
 
 	fusedQsr, err := plasma.GetFusedAmount(vctx, addr)
 	if err != nil {
@@ -331,25 +407,48 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 	}
 	availPlasma := pow.AvailableFusionPlasma(fusedQsr, usedSinceFrontier, sporkEnforced)
 
-	reqFused := basePlasma
-	if dynamicPlasmaActive {
-		reqFusedBig := new(big.Int).Mul(new(big.Int).SetUint64(basePlasma), new(big.Int).SetUint64(f.NextFusionPrice))
-		reqFusedBig.Add(reqFusedBig, new(big.Int).SetUint64(pow.PriceScaleFactor-1))
-		reqFusedBig.Div(reqFusedBig, new(big.Int).SetUint64(pow.PriceScaleFactor))
-		if !reqFusedBig.IsUint64() {
-			return nil, toRPCError(vmerr.ErrForbiddenParam)
+	fusedPlasmaFor := func(base uint64) (uint64, error) {
+		if !dynamicPlasmaActive {
+			return base, nil
 		}
-		reqFused = reqFusedBig.Uint64()
+		fused := new(big.Int).Mul(new(big.Int).SetUint64(base), new(big.Int).SetUint64(frontier.NextFusionPrice))
+		fused.Add(fused, new(big.Int).SetUint64(pow.PriceScaleFactor-1))
+		fused.Div(fused, new(big.Int).SetUint64(pow.PriceScaleFactor))
+		if !fused.IsUint64() {
+			return 0, vmerr.ErrForbiddenParam
+		}
+		return fused.Uint64(), nil
+	}
+	reqFused, err := fusedPlasmaFor(basePlasma)
+	if err != nil {
+		return nil, toRPCError(err)
 	}
 
 	var reqDiff uint64
 	if availPlasma < reqFused {
+		// When mining is required on an AccountBlock v2 user transaction, the
+		// block must carry a 16-byte EquiXSolution sidecar (+272 witness plasma
+		// once total witness bytes exceed the 96-byte free baseline). Re-evaluate
+		// basePlasma and reqFused with Difficulty=1 and EquiXSolution populated
+		// so callers mining to RequiredDifficulty are never under-quoted.
+		if isV2SignedUserProbe {
+			probe.Difficulty = 1
+			if len(probe.EquiXSolution) == 0 {
+				probe.EquiXSolution = make([]byte, crypto.EquiXSolutionSize)
+			}
+			if basePlasma, err = pow.GetBasePlasmaForAccountBlock(probe, sporkMask); err != nil {
+				return nil, toRPCError(err)
+			}
+			if reqFused, err = fusedPlasmaFor(basePlasma); err != nil {
+				return nil, toRPCError(err)
+			}
+		}
 		var reqWorkPlasma uint64
 		if dynamicPlasmaActive {
 			var effectivePlasma uint64
-			if f.NextFusionPrice > 0 {
+			if frontier.NextFusionPrice > 0 {
 				effBig := new(big.Int).Mul(new(big.Int).SetUint64(availPlasma), new(big.Int).SetUint64(pow.PriceScaleFactor))
-				effBig.Div(effBig, new(big.Int).SetUint64(f.NextFusionPrice))
+				effBig.Div(effBig, new(big.Int).SetUint64(frontier.NextFusionPrice))
 				if effBig.IsUint64() {
 					effectivePlasma = effBig.Uint64()
 				} else {
@@ -360,7 +459,7 @@ func (api *plasmaAPI) getRequiredPoWForAccountBlock(_ context.Context, raw json.
 			if basePlasma > effectivePlasma {
 				remBase = basePlasma - effectivePlasma
 			}
-			workBig := new(big.Int).Mul(new(big.Int).SetUint64(remBase), new(big.Int).SetUint64(f.NextWorkPrice))
+			workBig := new(big.Int).Mul(new(big.Int).SetUint64(remBase), new(big.Int).SetUint64(frontier.NextWorkPrice))
 			workBig.Add(workBig, new(big.Int).SetUint64(pow.PriceScaleFactor-1))
 			workBig.Div(workBig, new(big.Int).SetUint64(pow.PriceScaleFactor))
 			if !workBig.IsUint64() {

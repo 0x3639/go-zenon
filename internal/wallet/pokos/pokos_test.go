@@ -44,18 +44,19 @@ func TestBuildPoKoSRescueUnexposedAndExposedAndHybridUpgradePop(t *testing.T) {
 	var genHash types.Hash
 	genHash[0] = 0x45
 
-	// 1. Full 32-bit-ground R_PoKoS STARK rescue bundle (EXPOSED HasExposedPK = 1, ExpectedPubKeyA bound).
+	// 1. Full 32-bit-ground R_PoKoS STARK rescue bundle (EXPOSED HasExposedPK = 1, ExpectedPubKeyA & non-zero ExpectedRotationNonce bound).
 	var exposedPK [32]byte
 	copy(exposedPK[:], legacyKP.Public)
 	exposedBundle, err := pokos.BuildPoKoSRescue(edSeed, destKey, pokos.RescueRequest{
-		ChainIdentifier:     69,
-		GenesisMomentumHash: genHash,
-		TargetAddress:       legacyKP.Address,
-		SenderAddress:       destKey.Address,
-		SenderHeight:        2,
-		HasExposedPK:        1,
-		ExpectedPubKeyA:     exposedPK,
-		SunsetActive:        true,
+		ChainIdentifier:       69,
+		GenesisMomentumHash:   genHash,
+		TargetAddress:         legacyKP.Address,
+		SenderAddress:         destKey.Address,
+		SenderHeight:          2,
+		ExpectedRotationNonce: 7,
+		HasExposedPK:          1,
+		ExpectedPubKeyA:       exposedPK,
+		SunsetActive:          true,
 	})
 	if err != nil {
 		t.Fatalf("BuildPoKoSRescue (exposed): %v", err)
@@ -65,6 +66,22 @@ func TestBuildPoKoSRescueUnexposedAndExposedAndHybridUpgradePop(t *testing.T) {
 	}
 	if exposedBundle.PublicInputs.ExpectedPubKeyA != exposedPK {
 		t.Fatalf("ExpectedPubKeyA mismatch in exposed bundle")
+	}
+	_, _, wantNonce7Digest, err := pokos.SignAuthPop(destKey, pokos.AuthPopInput{
+		ChainIdentifier:       69,
+		GenesisMomentumHash:   genHash,
+		OpByte:                pokos.OpRescuePoKoS,
+		TargetAddress:         legacyKP.Address,
+		SenderAddress:         destKey.Address,
+		SenderHeight:          2,
+		ExpectedRotationNonce: 7,
+		PrevActivePubKeyHash:  types.ZeroHash,
+	})
+	if err != nil {
+		t.Fatalf("SignAuthPop(nonce=7): %v", err)
+	}
+	if exposedBundle.PopDigest != wantNonce7Digest {
+		t.Fatalf("BuildPoKoSRescue PopDigest = %x, want nonce=7 digest %x", exposedBundle.PopDigest, wantNonce7Digest)
 	}
 	if !crypto.VerifyPQBound(crypto.DomainAuthPopV3, destKey.PublicKeyWire(), exposedBundle.PopDigest[:], exposedBundle.NewKeyPopSignature) {
 		t.Fatalf("exposed bundle PoP signature failed verification")
@@ -107,6 +124,28 @@ func TestBuildPoKoSRescueUnexposedAndExposedAndHybridUpgradePop(t *testing.T) {
 	}
 	if !crypto.VerifyPQBound(crypto.DomainAuthPopV3, pureKey.PublicKeyWire(), upDigest[:], upSig) {
 		t.Fatalf("SignUpgradeHybridPop failed pure ML-DSA-44 verification")
+	}
+	// T4-06: Verify SignUpgradeHybridPop did NOT zeroize the shared *mldsa44.PrivateKey pointer
+	// inside hybridKey, so hybridKey can still sign both pre-sunset and post-sunset AccountBlock v2 hashes!
+	var blkHash types.Hash
+	blkHash[0] = 0x9a
+	pubW, fullHybridSig, err := wallet.SignAccountBlockHashV2(hybridKey, blkHash)
+	if err != nil {
+		t.Fatalf("SignAccountBlockHashV2 after SignUpgradeHybridPop: %v", err)
+	}
+	if !crypto.VerifyPQBound(crypto.DomainAccountBlockV2, pubW, blkHash[:], fullHybridSig) {
+		t.Fatal("hybridKey full v2 signature invalid after SignUpgradeHybridPop")
+	}
+	halfSig, err := hybridKey.Key.SignHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, blkHash[:])
+	if err != nil {
+		t.Fatalf("SignHybridMLDSAHalfBound after SignUpgradeHybridPop: %v", err)
+	}
+	parsedHybrid, err := crypto.ParsePQPublicKey(pubW)
+	if err != nil {
+		t.Fatalf("ParsePQPublicKey(pubW): %v", err)
+	}
+	if !parsedHybrid.VerifyHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, blkHash[:], halfSig) {
+		t.Fatal("hybridKey stripped post-sunset v2 signature invalid after SignUpgradeHybridPop")
 	}
 }
 
@@ -164,5 +203,62 @@ func TestBuildPoKoSRescuePreflightValidation(t *testing.T) {
 		if _, err := pokos.BuildPoKoSRescue(edSeed, destKey, req); !errors.Is(err, pokos.ErrInvalidRescueRequest) {
 			t.Fatalf("%s: got err=%v, want ErrInvalidRescueRequest", tc.name, err)
 		}
+	}
+}
+
+func TestTier4SignUpgradeHybridPopZeroizesWrapperAndPreservesHybridSigner(t *testing.T) {
+	legacyKS, err := wallet.NewRandomKeyStore()
+	if err != nil {
+		t.Fatalf("NewRandomKeyStore: %v", err)
+	}
+	defer legacyKS.Zeroize()
+
+	hybridKey, err := legacyKS.DeriveHybridForIndex(0)
+	if err != nil {
+		t.Fatalf("DeriveHybridForIndex: %v", err)
+	}
+	defer hybridKey.Zeroize()
+
+	var genHash types.Hash
+	genHash[0] = 0x45
+	upSig, upDigest, err := pokos.SignUpgradeHybridPop(hybridKey, pokos.AuthPopInput{
+		ChainIdentifier:       69,
+		GenesisMomentumHash:   genHash,
+		TargetAddress:         hybridKey.Address,
+		SenderAddress:         hybridKey.Address,
+		SenderHeight:          4,
+		ExpectedRotationNonce: 3,
+	})
+	if err != nil {
+		t.Fatalf("SignUpgradeHybridPop: %v", err)
+	}
+	pureKey, err := hybridKey.Key.ExtractPureMLDSA44KeyPair()
+	if err != nil {
+		t.Fatalf("ExtractPureMLDSA44KeyPair: %v", err)
+	}
+	defer pureKey.Zeroize()
+	if !crypto.VerifyPQBound(crypto.DomainAuthPopV3, pureKey.PublicKeyWire(), upDigest[:], upSig) {
+		t.Fatal("SignUpgradeHybridPop failed pure ML-DSA-44 verification")
+	}
+
+	var blkHash types.Hash
+	blkHash[0] = 0x9a
+	pubW, fullHybridSig, err := wallet.SignAccountBlockHashV2(hybridKey, blkHash)
+	if err != nil {
+		t.Fatalf("SignAccountBlockHashV2 after SignUpgradeHybridPop: %v", err)
+	}
+	if !crypto.VerifyPQBound(crypto.DomainAccountBlockV2, pubW, blkHash[:], fullHybridSig) {
+		t.Fatal("hybridKey full v2 signature invalid after SignUpgradeHybridPop")
+	}
+	halfSig, err := hybridKey.Key.SignHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, blkHash[:])
+	if err != nil {
+		t.Fatalf("SignHybridMLDSAHalfBound after SignUpgradeHybridPop: %v", err)
+	}
+	parsedHybrid, err := crypto.ParsePQPublicKey(pubW)
+	if err != nil {
+		t.Fatalf("ParsePQPublicKey(pubW): %v", err)
+	}
+	if !parsedHybrid.VerifyHybridMLDSAHalfBound(crypto.DomainAccountBlockV2, blkHash[:], halfSig) {
+		t.Fatal("hybridKey stripped post-sunset v2 signature invalid after SignUpgradeHybridPop")
 	}
 }
