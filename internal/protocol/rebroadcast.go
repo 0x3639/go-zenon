@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/codec/rlp"
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
@@ -84,7 +85,13 @@ func rebroadcastPassLimits(ms *chain.MomentumStore, params *common.ProtocolParam
 	if !isDP || ms == nil {
 		return perAcct, perPass, maxBytes
 	}
-	vars := pow.DefaultPlasmaVariablesFromParams(params)
+	var sporkMask uint64
+	if hh, idErr := ms.Identifier(); idErr == nil && hh.Height >= 1 {
+		if m, mErr := ms.SporkMaskAtHeight(hh.Height+1, params); mErr == nil {
+			sporkMask = m
+		}
+	}
+	vars := pow.DefaultPlasmaVariablesForSporkMask(params, sporkMask)
 	if raw, ok, err := ms.GetAccountStore(types.PlasmaContract).GetStorage(rebroadcastPlasmaVarsKey); err == nil && ok && len(raw) > 0 {
 		if decoded, decErr := pow.DecodeABI(raw); decErr == nil {
 			vars = decoded
@@ -304,39 +311,64 @@ func (pm *ProtocolManager) rebroadcastTxsWithDelivery(blocks []*nom.AccountBlock
 		if len(chunks) == 0 {
 			return 0, nil
 		}
-	} else if len(valid) <= TxBroadcastMaxBatchBlocks {
-		payload, err := EncodeTxMsg(valid)
-		if err != nil || len(payload) > MaxMessageSize {
-			return 0, nil
-		}
-		chunks = []rebroadcastChunk{{blockHashes: blockHashes, knownKeys: knownKeys, payload: payload}}
 	} else {
-		// Split large high-TPS rebroadcast passes into bounded <= 64-block /
-		// <= 512 KiB TxMsg frames so every frame stays small on the wire.
-		start := 0
-		for start < len(valid) {
-			end := start
-			estBytes := 9
-			for end < len(valid) && end-start < TxBroadcastMaxBatchBlocks {
-				blkEst := estimateBlockWireBytes(valid[end])
-				if end > start && estBytes+blkEst > TxBroadcastMaxBatchBytes {
-					break
-				}
-				estBytes += blkEst
-				end++
-			}
-			payload, err := EncodeTxMsg(valid[start:end])
-			if err != nil || len(payload) > MaxMessageSize {
-				start = end
+		// Split post-DynamicPlasmaSpork rebroadcast passes into bounded
+		// <= TxBroadcastMaxBatchBlocks (64) and <= TxBroadcastMaxBatchBytes (512 KiB)
+		// TxMsg frames using exact per-block RLP encoding (allowing a single
+		// oversized-witness block <= MaxMessageSize in its own 1-tx frame).
+		const maxListHeaderBytes = 9
+		type encodedRebroadcastItem struct {
+			blockHash types.Hash
+			knownKey  types.Hash
+			raw       []byte
+		}
+		encoded := make([]encodedRebroadcastItem, 0, len(valid))
+		for i, blk := range valid {
+			raw, err := blk.EncodeRLP()
+			if err != nil || len(raw)+maxListHeaderBytes > MaxMessageSize {
 				continue
 			}
-			chunks = append(chunks, rebroadcastChunk{
-				blockHashes: blockHashes[start:end],
-				knownKeys:   knownKeys[start:end],
-				payload:     payload,
+			encoded = append(encoded, encodedRebroadcastItem{
+				blockHash: blockHashes[i],
+				knownKey:  knownKeys[i],
+				raw:       raw,
 			})
-			start = end
 		}
+		if len(encoded) == 0 {
+			return 0, nil
+		}
+		var (
+			body   []byte
+			cHash  []types.Hash
+			cKnown []types.Hash
+		)
+		flushChunk := func() {
+			if len(cHash) == 0 {
+				return
+			}
+			payload := rlp.AppendList(nil, body)
+			body = body[:0]
+			if len(payload) <= MaxMessageSize {
+				chunks = append(chunks, rebroadcastChunk{
+					blockHashes: cHash,
+					knownKeys:   cKnown,
+					payload:     payload,
+				})
+			}
+			cHash = nil
+			cKnown = nil
+		}
+		for _, item := range encoded {
+			if len(cHash) > 0 && (len(cHash) >= TxBroadcastMaxBatchBlocks ||
+				len(body)+len(item.raw)+maxListHeaderBytes > TxBroadcastMaxBatchBytes ||
+				len(body)+len(item.raw)+maxListHeaderBytes > MaxMessageSize) {
+				flushChunk()
+			}
+			body = append(body, item.raw...)
+			cHash = append(cHash, item.blockHash)
+			cKnown = append(cKnown, item.knownKey)
+		}
+		flushChunk()
 		if len(chunks) == 0 {
 			return 0, nil
 		}

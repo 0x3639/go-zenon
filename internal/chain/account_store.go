@@ -716,6 +716,9 @@ func (s *AccountStore) GetLegacyEd25519PK() ([32]byte, bool, error) {
 		if len(raw) != crypto.Ed25519PubKeySize {
 			return fmt.Errorf("%w: legacy ed25519 pk len=%d, want %d", ErrCorruptEncoding, len(raw), crypto.Ed25519PubKeySize)
 		}
+		if vErr := crypto.ValidateEd25519PublicKey(raw); vErr != nil {
+			return fmt.Errorf("%w: legacy ed25519 pk: %v", ErrCorruptEncoding, vErr)
+		}
 		copy(pk[:], raw)
 		return nil
 	})
@@ -725,12 +728,15 @@ func (s *AccountStore) GetLegacyEd25519PK() ([32]byte, bool, error) {
 	return pk, true, nil
 }
 
-// SetLegacyEd25519PK writes a 32-byte raw Ed25519 public key to [0x0a].
+// SetLegacyEd25519PK writes a validated 32-byte raw Ed25519 public key to [0x0a].
 // Callers MUST only invoke this when SporkBitPQAccounts is active at H_inc and
 // block.Version >= 2 (F-04.1).
 func (s *AccountStore) SetLegacyEd25519PK(edPub []byte) error {
 	if len(edPub) != crypto.Ed25519PubKeySize {
 		return crypto.ErrInvalidWirePublicKey
+	}
+	if err := crypto.ValidateEd25519PublicKey(edPub); err != nil {
+		return fmt.Errorf("%w: %v", crypto.ErrInvalidWirePublicKey, err)
 	}
 	return s.put([]byte{KeyAccountLegacyEd25519PK}, edPub)
 }

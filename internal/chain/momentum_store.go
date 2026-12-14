@@ -1439,6 +1439,17 @@ func (ms *MomentumStore) GetAccountBlockByHash(blockHash types.Hash) (*nom.Accou
 // frontierIdentifierKey is a read-only 1-byte key avoiding slice heap escapes on hot reads.
 var frontierIdentifierKey = [1]byte{KeyFrontierIdentifier}
 
+// FrontierView returns the underlying immutable *storage.FrontierView when ms
+// is a read-only store directly backed by one (and nil when backed by a staging
+// overlay or custom KVReader).
+func (ms *MomentumStore) FrontierView() *storage.FrontierView {
+	if ms == nil || ms.overlay != nil {
+		return nil
+	}
+	view, _ := ms.reader.(*storage.FrontierView)
+	return view
+}
+
 // frontierFromPinnedView extracts (Hash, Height) directly from an immutable
 // *storage.FrontierView with 0 store reads and 0 heap allocations.
 func (ms *MomentumStore) frontierFromPinnedView() (types.HashHeight, bool) {
@@ -1534,18 +1545,9 @@ func (ms *MomentumStore) SporkMaskErr() (uint64, error) {
 			return mask, nil
 		}
 	}
-	ids := [11]types.Hash{
-		types.AcceleratorSpork,
-		types.BridgeAndLiquiditySpork,
-		types.HtlcSpork,
-		types.DynamicPlasmaSpork,
-		types.PtlcSpork,
-		types.StateRootSpork,
-		types.PQAccountsSpork,
-		types.MomentumMahiPQSpork,
-		types.ProofFirstZenoSpork,
-		types.BitcoinAndEdgeSpork,
-		types.LegacyCryptoSunsetSpork,
+	ids := defaultMaskSporkIDs()
+	if ms.sporkIdx != nil {
+		ids = ms.sporkIdx.MaskSporkIDs()
 	}
 	var vals [11]bool
 	for i, id := range ids {
@@ -1665,24 +1667,6 @@ func isCanonicalInView(view *storage.FrontierView, hh types.HashHeight) (bool, e
 	return len(raw) == 8 && gotH == hh.Height, nil
 }
 
-func hasDefaultSporkIDs(params *common.ProtocolParams) bool {
-	if params == nil {
-		return true
-	}
-	cfg := params.Config()
-	return types.Hash(cfg.AcceleratorSporkID) == types.AcceleratorSpork &&
-		types.Hash(cfg.BridgeAndLiquiditySporkID) == types.BridgeAndLiquiditySpork &&
-		types.Hash(cfg.HtlcSporkID) == types.HtlcSpork &&
-		types.Hash(cfg.DynamicPlasmaSporkID) == types.DynamicPlasmaSpork &&
-		types.Hash(cfg.PtlcSporkID) == types.PtlcSpork &&
-		types.Hash(cfg.StateRootSporkID) == types.StateRootSpork &&
-		types.Hash(cfg.PQAccountsSporkID) == types.PQAccountsSpork &&
-		types.Hash(cfg.MomentumMahiPQSporkID) == types.MomentumMahiPQSpork &&
-		types.Hash(cfg.ProofFirstZenoSporkID) == types.ProofFirstZenoSpork &&
-		types.Hash(cfg.BitcoinAndEdgeSporkID) == types.BitcoinAndEdgeSpork &&
-		types.Hash(cfg.LegacyCryptoSunsetSporkID) == types.LegacyCryptoSunsetSpork
-}
-
 // IsSporkActiveAtHeight reports whether spork id was BOTH recorded/landed on
 // chain at or before height (activatedAt <= height) AND enforced at height
 // (height > 1 && Activated && EnforcementHeight <= height; spec/05 §1.2,
@@ -1758,8 +1742,7 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 		return 0, nil
 	}
 
-	defaultIDs := hasDefaultSporkIDs(params)
-	if defaultIDs && ms.sporkIdx != nil && ms.overlay == nil {
+	if ms.sporkIdx != nil && ms.overlay == nil && ms.sporkIdx.MatchesMaskParams(params) {
 		if height >= frontierHH.Height {
 			if mask, matched := ms.sporkIdx.SporkMaskForFrontierAtHeight(frontierHH, height); matched {
 				return mask, nil
@@ -1775,22 +1758,9 @@ func (ms *MomentumStore) SporkMaskAtHeight(height uint64, params *common.Protoco
 		}
 	}
 
-	if params == nil {
-		params = common.AlphanetParams()
-	}
-	pCfg := params.Config()
-	ids := [11]types.Hash{
-		types.Hash(pCfg.AcceleratorSporkID),
-		types.Hash(pCfg.BridgeAndLiquiditySporkID),
-		types.Hash(pCfg.HtlcSporkID),
-		types.Hash(pCfg.DynamicPlasmaSporkID),
-		types.Hash(pCfg.PtlcSporkID),
-		types.Hash(pCfg.StateRootSporkID),
-		types.Hash(pCfg.PQAccountsSporkID),
-		types.Hash(pCfg.MomentumMahiPQSporkID),
-		types.Hash(pCfg.ProofFirstZenoSporkID),
-		types.Hash(pCfg.BitcoinAndEdgeSporkID),
-		types.Hash(pCfg.LegacyCryptoSunsetSporkID),
+	ids := maskSporkIDsFromParams(params)
+	if params == nil && ms.sporkIdx != nil {
+		ids = ms.sporkIdx.MaskSporkIDs()
 	}
 
 	if height >= frontierHH.Height {

@@ -435,19 +435,12 @@ func (s *ConsensusSwitcher) ResolveMomentumProducer(ms *chain.MomentumStore, m *
 	if ms == nil || m == nil || m.Height <= 1 {
 		return types.ZeroAddress, false
 	}
-	s.mu.RLock()
-	v1, hasV2 := s.v1, s.v2 != nil
-	s.mu.RUnlock()
-
-	if hasV2 && s.sporkID != types.ZeroHash && s.sporks != nil && s.sporks.IsSporkActiveAt(m.Height, s.sporkID) {
-		if sl := s.acquireV2(); sl != nil {
-			defer sl.release()
-			if r, ok := sl.eng.(momentumProducerResolver); ok {
-				return r.ResolveMomentumProducer(ms, m)
-			}
-		}
+	eng, sl, err := s.engineAt(ms, m.Height)
+	if err != nil {
+		return types.ZeroAddress, false
 	}
-	if r, ok := v1.(momentumProducerResolver); ok {
+	defer sl.release()
+	if r, ok := eng.(momentumProducerResolver); ok {
 		return r.ResolveMomentumProducer(ms, m)
 	}
 	return types.ZeroAddress, false

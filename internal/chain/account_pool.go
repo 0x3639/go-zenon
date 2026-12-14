@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain/cache"
+	"github.com/0x3639/go-zenon-v1/internal/codec/abi"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
@@ -246,9 +248,11 @@ type accountManager struct {
 // AccountPoolSnapshot holds a deep-copied snapshot of uncommitted account state
 // captured by SnapshotUncommitted and restored bit-for-bit by RestoreUncommitted.
 type AccountPoolSnapshot struct {
-	full      bool
-	accounts  map[types.Address][]uncommittedEntry
-	headSince map[types.Address]uint64
+	full              bool
+	accounts          map[types.Address][]uncommittedEntry
+	headSince         map[types.Address]uint64
+	authChangedAt     map[types.Address]uint64
+	authPrunedThrough uint64
 	// order lists every snapshotted address of a full snapshot in the pool's
 	// FIFO eviction order (oldest first; embedded addresses, which are never
 	// evicted, last), so a full restore preserves which account is evicted
@@ -323,6 +327,7 @@ type accountPoolMomentumHelpers struct {
 	chainCache       *cache.ChainCache
 	rollbackSeq      *atomic.Uint64
 	frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
+	params           *common.ProtocolParams
 }
 
 func noopRelease() {}
@@ -407,6 +412,16 @@ func (ap *AccountPool) attachMomentumHelpersWithRollbackSeq(sporkIdx *SporkIndex
 }
 
 func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex, cc *cache.ChainCache, rollbackSeq *atomic.Uint64, frontierHdrCache *atomic.Pointer[cachedMomentumHeader]) {
+	ap.attachMomentumHelpersWithParams(sporkIdx, cc, rollbackSeq, frontierHdrCache, nil)
+}
+
+func (ap *AccountPool) attachMomentumHelpersWithParams(
+	sporkIdx *SporkIndex,
+	cc *cache.ChainCache,
+	rollbackSeq *atomic.Uint64,
+	frontierHdrCache *atomic.Pointer[cachedMomentumHeader],
+	params *common.ProtocolParams,
+) {
 	if ap == nil {
 		return
 	}
@@ -415,6 +430,7 @@ func (ap *AccountPool) attachMomentumHelpersWithHeaderCache(sporkIdx *SporkIndex
 		chainCache:       cc,
 		rollbackSeq:      rollbackSeq,
 		frontierHdrCache: frontierHdrCache,
+		params:           params,
 	})
 }
 
@@ -1049,7 +1065,11 @@ func (ap *AccountPool) GetFrontierAccountStoreOverBase(
 		}
 	}
 	as := NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil)
-	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, nom.NewSidecarGetterWitnessReader(view)))
+	var fallback nom.WitnessReader
+	if view != nil {
+		fallback = nom.NewSidecarGetterWitnessReader(view)
+	}
+	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, fallback))
 	return as, ap.releaseFuncFor(view)
 }
 
@@ -1156,7 +1176,11 @@ func (ap *AccountPool) GetAccountStoreOverBase(
 		}
 	}
 	as := NewAccountStoreReader(addr, &overlayKVReader{ov: ov}, nil, nil)
-	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, nom.NewSidecarGetterWitnessReader(view)))
+	var fallback nom.WitnessReader
+	if view != nil {
+		fallback = nom.NewSidecarGetterWitnessReader(view)
+	}
+	as.SetWitnessReader(nom.NewBlockPointerWitnessReader(v2Ptrs, fallback))
 	return as, ap.releaseFuncFor(view), nil
 }
 
@@ -1413,16 +1437,18 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 	effPF, effPW := pF, pW
 	effGrace := grace
 
-	if view != nil && view.Height > 1 && !types.IsEmbeddedAddress(addr) {
+	if view != nil && view.Height >= 1 && !types.IsEmbeddedAddress(addr) {
 		var sporkIdx *SporkIndex
 		var cc *cache.ChainCache
 		var rollbackSeq *atomic.Uint64
 		var frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
+		var helperParams *common.ProtocolParams
 		if h := ap.momHelpers.Load(); h != nil {
 			sporkIdx = h.sporkIdx
 			cc = h.chainCache
 			rollbackSeq = h.rollbackSeq
 			frontierHdrCache = h.frontierHdrCache
+			helperParams = h.params
 		}
 		ms := NewMomentumStoreReader(view, nil, sporkIdx, nil)
 		ms.SetChainCache(cc)
@@ -1431,39 +1457,60 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 		if vs, ok := ap.stable.(*storage.VersionedStore); ok && (sporkIdx != nil || cc != nil) {
 			ms.SetCanonicalStore(vs)
 		}
-		req, reqErr := NewAcknowledgementRequirement(ms)
-		if reqErr != nil {
+		nextIncMask, maskErr := ms.SporkMaskAtHeight(view.Height+1, helperParams)
+		if maskErr != nil {
 			view.Release()
 			ap.mu.Unlock()
-			return reqErr
+			return maskErr
 		}
-		if req.Active() {
-			if checkErr := req.Check(incoming); checkErr != nil {
+		if (nextIncMask & common.SporkBitLegacyCryptoSunset) != 0 {
+			invalid, sErr := isUserBlockInvalidAtSunset(incoming, nextIncMask, ms, helperParams)
+			if sErr != nil {
 				view.Release()
 				ap.mu.Unlock()
-				return checkErr
+				return sErr
+			}
+			if invalid {
+				view.Release()
+				ap.mu.Unlock()
+				return ErrStaleAuthGeneration
 			}
 		}
-		// Bind Dynamic Plasma frontier prices and any requested 1-step parent
-		// grace directly to the SAME admission FrontierView that supplies
-		// admittedAt, so a concurrent canonical commit between ApplyBlock and
-		// insertion can never widen parent grace beyond 1 momentum or grant a
-		// Case-2 TTL reset to a block underpriced at admittedAt.
-		if sporkIdx != nil {
-			effIsDP = sporkIdx.IsSporkActiveAt(view.Height, types.DynamicPlasmaSpork)
-			if effIsDP {
-				if fm, fmErr := ms.FrontierHeader(); fmErr == nil && fm != nil {
-					effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
-					if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
-						effGrace = PriceGrace{}
-						if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
-							effGrace.FusionPrice, effGrace.WorkPrice = pPF, pPW
+		if view.Height > 1 {
+			req, reqErr := NewAcknowledgementRequirement(ms)
+			if reqErr != nil {
+				view.Release()
+				ap.mu.Unlock()
+				return reqErr
+			}
+			if req.Active() {
+				if checkErr := req.Check(incoming); checkErr != nil {
+					view.Release()
+					ap.mu.Unlock()
+					return checkErr
+				}
+			}
+			// Bind Dynamic Plasma frontier prices and any requested 1-step parent
+			// grace directly to the SAME admission FrontierView that supplies
+			// admittedAt, so a concurrent canonical commit between ApplyBlock and
+			// insertion can never widen parent grace beyond 1 momentum or grant a
+			// Case-2 TTL reset to a block underpriced at admittedAt.
+			if sporkIdx != nil {
+				effIsDP = sporkIdx.IsSporkActiveAt(view.Height, types.DynamicPlasmaSpork)
+				if effIsDP {
+					if fm, fmErr := ms.FrontierHeader(); fmErr == nil && fm != nil {
+						effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
+						if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
+							effGrace = PriceGrace{}
+							if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+								effGrace.FusionPrice, effGrace.WorkPrice = pPF, pPW
+							}
 						}
 					}
+				} else {
+					effPF, effPW = pow.MinResourcePrice, pow.MinResourcePrice
+					effGrace = PriceGrace{}
 				}
-			} else {
-				effPF, effPW = pow.MinResourcePrice, pow.MinResourcePrice
-				effGrace = PriceGrace{}
 			}
 		}
 	}
@@ -1868,11 +1915,20 @@ func (ap *AccountPool) SnapshotUncommitted(addrs ...types.Address) *AccountPoolS
 // eviction order so restoreUncommittedLocked can rebuild it exactly. Caller
 // MUST hold ap.mu.
 func (ap *AccountPool) snapshotUncommittedLocked() *AccountPoolSnapshot {
+	var authChangedCopy map[types.Address]uint64
+	if len(ap.authChangedAt) > 0 {
+		authChangedCopy = make(map[types.Address]uint64, len(ap.authChangedAt))
+		for addr, h := range ap.authChangedAt {
+			authChangedCopy[addr] = h
+		}
+	}
 	snap := &AccountPoolSnapshot{
-		full:      true,
-		accounts:  make(map[types.Address][]uncommittedEntry, len(ap.managers)),
-		headSince: make(map[types.Address]uint64, len(ap.managers)),
-		order:     make([]types.Address, 0, len(ap.managers)),
+		full:              true,
+		accounts:          make(map[types.Address][]uncommittedEntry, len(ap.managers)),
+		headSince:         make(map[types.Address]uint64, len(ap.managers)),
+		authChangedAt:     authChangedCopy,
+		authPrunedThrough: ap.authPrunedThrough,
+		order:             make([]types.Address, 0, len(ap.managers)),
 	}
 	capture := func(addr types.Address, mgr *accountManager) {
 		cp := make([]uncommittedEntry, len(mgr.entries))
@@ -2330,6 +2386,15 @@ func (ap *AccountPool) restoreUncommittedLocked(snap *AccountPoolSnapshot) {
 		}
 		ap.managers = make(map[types.Address]*accountManager, len(snap.accounts))
 		ap.evictOrder.Init()
+		if len(snap.authChangedAt) > 0 {
+			ap.authChangedAt = make(map[types.Address]uint64, len(snap.authChangedAt))
+			for addr, h := range snap.authChangedAt {
+				ap.authChangedAt[addr] = h
+			}
+		} else {
+			ap.authChangedAt = nil
+		}
+		ap.authPrunedThrough = snap.authPrunedThrough
 		restoredTotal := 0
 		restoredUsers := 0
 		// Re-attach in recorded FIFO order so eviction order is preserved,
@@ -2715,12 +2780,14 @@ func (ap *AccountPool) UnwindAuthChangesTo(targetHeight uint64) {
 	if ap.authPrunedThrough > targetHeight {
 		ap.authPrunedThrough = targetHeight
 	}
+	clampedHead := false
 	for _, mgr := range ap.managers {
 		if mgr == nil {
 			continue
 		}
 		if mgr.headSinceHeight > targetHeight {
 			mgr.headSinceHeight = targetHeight
+			clampedHead = true
 		}
 		for i := range mgr.entries {
 			if mgr.entries[i].verifiedAtHeight > targetHeight {
@@ -2730,6 +2797,9 @@ func (ap *AccountPool) UnwindAuthChangesTo(targetHeight uint64) {
 				mgr.entries[i].admittedAtHeight = targetHeight
 			}
 		}
+	}
+	if clampedHead {
+		ap.recomputeEarliestExpiryLocked()
 	}
 	ap.mu.Unlock()
 }
@@ -2865,6 +2935,214 @@ func (ap *AccountPool) EvictUncommittedFromHeight(addr types.Address, fromHeight
 //     generated pre-Spork #10 that missed inclusion before H_spork10; M-1);
 //   - Any embedded contract receive whose inclusion-height spork mask changed
 //     between verifiedAtHeight + 1 and committedHeight + 1 (e.g. Spork #10/#14).
+const sunsetPoolABIJSON = `[
+	{"type":"variable","name":"bridgeInfo","inputs":[
+		{"name":"administrator","type":"address"},
+		{"name":"compressedTssECDSAPubKey","type":"string"},
+		{"name":"decompressedTssECDSAPubKey","type":"string"},
+		{"name":"allowKeyGen","type":"bool"},
+		{"name":"halted","type":"bool"},
+		{"name":"unhaltedAt","type":"uint64"},
+		{"name":"unhaltDurationInMomentums","type":"uint64"},
+		{"name":"tssNonce","type":"uint64"},
+		{"name":"metadata","type":"string"}
+	]},
+	{"type":"function","name":"RescueWithPoKoS","inputs":[
+		{"name":"targetAddress","type":"address"},
+		{"name":"algId","type":"uint8"},
+		{"name":"newPublicKey","type":"bytes"},
+		{"name":"newKeyPopSignature","type":"bytes"}
+	]}
+]`
+
+var sunsetPoolABI = sync.OnceValue(func() abi.ABI {
+	parsed, err := abi.ParseJSON([]byte(sunsetPoolABIJSON))
+	if err != nil {
+		panic(fmt.Sprintf("chain: invalid static sunset pool ABI: %v", err))
+	}
+	return parsed
+})
+
+var (
+	sunsetSelAuthUpgradeHybridToPure   = [4]byte{0xe2, 0x04, 0x3a, 0x81}
+	sunsetSelAuthRescueWithPoKoS       = [4]byte{0x60, 0xc3, 0xb4, 0x70}
+	sunsetSelBridgeWrapToken           = [4]byte{0x61, 0xd2, 0x24, 0xbc}
+	sunsetSelBridgeUpdateWrapRequest   = [4]byte{0xd4, 0xbb, 0x11, 0xc0}
+	sunsetSelBridgeUnwrapToken         = [4]byte{0xb6, 0x06, 0x94, 0x01}
+	sunsetSelBridgeRedeem              = [4]byte{0xd4, 0xe0, 0x6c, 0x79}
+	sunsetSelBridgeChangeTssECDSAPub   = [4]byte{0x15, 0xa0, 0xc6, 0x41}
+	sunsetSelBridgeHalt                = [4]byte{0x72, 0x33, 0x4d, 0x21}
+	sunsetSelSwapRetrieveAssets        = [4]byte{0x47, 0xf1, 0x2c, 0x81}
+	sunsetSelPillarRegisterLegacy      = [4]byte{0xe4, 0x58, 0x82, 0x07}
+	sunsetSelPtlcCreate                = [4]byte{0x22, 0xce, 0xc8, 0xee}
+	sunsetSelPtlcCreateWithReclaimLock = [4]byte{0x58, 0x9d, 0x76, 0x0a}
+	sunsetSelPtlcUnlock                = [4]byte{0xd3, 0x37, 0x91, 0xd3}
+	sunsetSelPtlcProxyUnlock           = [4]byte{0x8b, 0xff, 0xc2, 0x16}
+	sunsetSelPtlcReclaimWithSignature  = [4]byte{0x98, 0x5e, 0x59, 0x4e}
+	sunsetBridgeInfoStorageKey         = [1]byte{0x03}
+)
+
+const sunsetPtlcMaxClassicalPointType uint8 = 2
+
+func resolveSunsetBridgeAdmin(ms *MomentumStore, params *common.ProtocolParams) (types.Address, error) {
+	p := params
+	if p == nil {
+		p = common.AlphanetParams()
+	}
+	admin := types.Address(p.Config().InitialBridgeAdministrator)
+	if ms == nil {
+		return admin, nil
+	}
+	raw, ok, err := ms.GetAccountStore(types.BridgeContract).GetStorage(sunsetBridgeInfoStorageKey[:])
+	if err != nil {
+		return types.ZeroAddress, err
+	}
+	if !ok {
+		return admin, nil
+	}
+	var bi struct {
+		Administrator              types.Address
+		CompressedTssECDSAPubKey   string
+		DecompressedTssECDSAPubKey string
+		AllowKeyGen                bool
+		Halted                     bool
+		UnhaltedAt                 uint64
+		UnhaltDurationInMomentums  uint64
+		TssNonce                   uint64
+		Metadata                   string
+	}
+	if uErr := sunsetPoolABI().UnpackExactVariable(&bi, "bridgeInfo", raw); uErr != nil {
+		return types.ZeroAddress, fmt.Errorf("%w: bridgeInfo: %v", ErrCorruptEncoding, uErr)
+	}
+	return bi.Administrator, nil
+}
+
+func isUserSendDisabledAtSunset(
+	blk *nom.AccountBlock,
+	nextIncMask uint64,
+	ms *MomentumStore,
+	params *common.ProtocolParams,
+) (bool, error) {
+	if blk == nil || !blk.IsSendBlock() || len(blk.Data) < 4 {
+		return false, nil
+	}
+	var sel [4]byte
+	copy(sel[:], blk.Data[:4])
+
+	switch blk.ToAddress {
+	case types.BridgeContract:
+		switch sel {
+		case sunsetSelBridgeWrapToken,
+			sunsetSelBridgeUpdateWrapRequest,
+			sunsetSelBridgeUnwrapToken,
+			sunsetSelBridgeRedeem,
+			sunsetSelBridgeChangeTssECDSAPub:
+			return true, nil
+		case sunsetSelBridgeHalt:
+			admin, err := resolveSunsetBridgeAdmin(ms, params)
+			if err != nil {
+				return false, err
+			}
+			return blk.Address != admin, nil
+		}
+
+	case types.SwapContract:
+		return sel == sunsetSelSwapRetrieveAssets, nil
+
+	case types.PillarContract:
+		return sel == sunsetSelPillarRegisterLegacy, nil
+
+	case types.PtlcContract:
+		switch sel {
+		case sunsetSelPtlcCreate:
+			var p struct {
+				ExpirationTime int64
+				PointType      uint8
+				PointLock      []byte
+				Destination    types.Address
+			}
+			if err := ptlcExtractABI().UnpackMethod(&p, "Create", blk.Data); err != nil || p.PointType <= sunsetPtlcMaxClassicalPointType {
+				return true, nil
+			}
+		case sunsetSelPtlcCreateWithReclaimLock:
+			var p struct {
+				ExpirationTime   int64
+				PointType        uint8
+				PointLock        []byte
+				Destination      types.Address
+				ReclaimPointType uint8
+				ReclaimPointLock []byte
+			}
+			if err := ptlcExtractABI().UnpackMethod(&p, "CreateWithReclaimLock", blk.Data); err != nil ||
+				p.PointType <= sunsetPtlcMaxClassicalPointType || p.ReclaimPointType <= sunsetPtlcMaxClassicalPointType {
+				return true, nil
+			}
+		case sunsetSelPtlcUnlock, sunsetSelPtlcProxyUnlock, sunsetSelPtlcReclaimWithSignature:
+			if (nextIncMask & common.SporkBitBitcoinAndEdge) == 0 {
+				return true, nil
+			}
+		}
+
+	case types.AuthRegistryContract:
+		if sel == sunsetSelAuthRescueWithPoKoS {
+			var p struct {
+				TargetAddress      types.Address
+				AlgId              uint8
+				NewPublicKey       []byte
+				NewKeyPopSignature []byte
+			}
+			if err := sunsetPoolABI().UnpackMethod(&p, "RescueWithPoKoS", blk.Data); err != nil || p.AlgId == crypto.AlgHybridEdMLDSA44 {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func isUserBlockInvalidAtSunset(
+	blk *nom.AccountBlock,
+	nextIncMask uint64,
+	ms *MomentumStore,
+	params *common.ProtocolParams,
+) (bool, error) {
+	if blk == nil || blk.Version < 2 || len(blk.Signature) == 0 {
+		return true, nil
+	}
+	sigAlg, err := crypto.ValidateSignatureWire(blk.Signature)
+	if err != nil {
+		return true, nil
+	}
+	if len(blk.PublicKey) > 0 {
+		pubAlg, pErr := crypto.ValidatePublicKeyWire(blk.PublicKey)
+		if pErr != nil || pubAlg != sigAlg {
+			return true, nil
+		}
+	}
+	switch sigAlg {
+	case crypto.AlgEd25519:
+		return true, nil
+	case crypto.AlgHybridEdMLDSA44:
+		if blk.BlockType != nom.BlockTypeUserSend ||
+			blk.ToAddress != types.AuthRegistryContract ||
+			len(blk.Data) < 4 {
+			return true, nil
+		}
+		var sel [4]byte
+		copy(sel[:], blk.Data[:4])
+		if sel != sunsetSelAuthUpgradeHybridToPure {
+			return true, nil
+		}
+		for _, b := range blk.Signature[1 : 1+crypto.Ed25519SigSize] {
+			if b != 0 {
+				return true, nil
+			}
+		}
+		return false, nil
+	default:
+		return isUserSendDisabledAtSunset(blk, nextIncMask, ms, params)
+	}
+}
+
 func (ap *AccountPool) evictStaleEmbeddedReceivesDeferred(
 	committedHeight uint64,
 	sporkIdx *SporkIndex,
@@ -2873,10 +3151,21 @@ func (ap *AccountPool) evictStaleEmbeddedReceivesDeferred(
 		return nil
 	}
 	var nextIncMask uint64
-	var wantV2 bool
+	var wantV2, sunsetActive bool
 	if sporkIdx != nil {
 		nextIncMask = sporkIdx.SporkMaskAt(committedHeight + 1)
 		wantV2 = (nextIncMask & common.SporkBitPQAccounts) != 0
+		sunsetActive = (nextIncMask & common.SporkBitLegacyCryptoSunset) != 0
+	}
+	var helperParams *common.ProtocolParams
+	var cc *cache.ChainCache
+	var rollbackSeq *atomic.Uint64
+	var frontierHdrCache *atomic.Pointer[cachedMomentumHeader]
+	if h := ap.momHelpers.Load(); h != nil {
+		helperParams = h.params
+		cc = h.chainCache
+		rollbackSeq = h.rollbackSeq
+		frontierHdrCache = h.frontierHdrCache
 	}
 
 	ap.mu.Lock()
@@ -2884,24 +3173,46 @@ func (ap *AccountPool) evictStaleEmbeddedReceivesDeferred(
 		ap.mu.Unlock()
 		return nil
 	}
+	var (
+		sunsetView *storage.FrontierView
+		sunsetMS   *MomentumStore
+	)
+	if sunsetActive {
+		sunsetView = ap.acquireRawStableView()
+		if sunsetView != nil {
+			sunsetMS = NewMomentumStoreReader(sunsetView, nil, sporkIdx, nil)
+			sunsetMS.SetChainCache(cc)
+			sunsetMS.SetRollbackSeq(rollbackSeq)
+			sunsetMS.setFrontierHeaderCache(frontierHdrCache)
+		}
+	}
 	var batches []accountDeletionBatch
+	userEvicted := false
 	for addr, mgr := range ap.managers {
-		if !types.IsEmbeddedAddress(addr) || mgr == nil || len(mgr.entries) == 0 {
+		if mgr == nil || len(mgr.entries) == 0 {
+			continue
+		}
+		isEmbedded := types.IsEmbeddedAddress(addr)
+		if !isEmbedded && !sunsetActive {
 			continue
 		}
 		firstStale := -1
 		for i := range mgr.entries {
 			e := &mgr.entries[i]
 			stale := false
-			if addr == types.AuthRegistryContract && e.verifiedAtHeight < committedHeight {
-				stale = true
-			} else if sporkIdx != nil {
-				if e.block != nil && (e.block.Version >= 2) != wantV2 {
+			if isEmbedded {
+				if addr == types.AuthRegistryContract && e.verifiedAtHeight < committedHeight {
 					stale = true
-				} else if e.verifiedAtHeight > 0 && e.verifiedAtHeight < committedHeight &&
-					sporkIdx.SporkMaskAt(e.verifiedAtHeight+1) != nextIncMask {
-					stale = true
+				} else if sporkIdx != nil {
+					if e.block != nil && (e.block.Version >= 2) != wantV2 {
+						stale = true
+					} else if e.verifiedAtHeight > 0 && e.verifiedAtHeight < committedHeight &&
+						sporkIdx.SporkMaskAt(e.verifiedAtHeight+1) != nextIncMask {
+						stale = true
+					}
 				}
+			} else if invalid, sErr := isUserBlockInvalidAtSunset(e.block, nextIncMask, sunsetMS, helperParams); sErr == nil && invalid {
+				stale = true
 			}
 			if stale {
 				firstStale = i
@@ -2923,10 +3234,19 @@ func (ap *AccountPool) evictStaleEmbeddedReceivesDeferred(
 			clear(mgr.entries[firstStale:])
 			mgr.entries = mgr.entries[:firstStale]
 		}
+		if !isEmbedded {
+			userEvicted = true
+		}
 		batches = append(batches, accountDeletionBatch{
 			addr:    addr,
 			deleted: del,
 		})
+	}
+	if sunsetView != nil {
+		sunsetView.Release()
+	}
+	if userEvicted {
+		ap.recomputeEarliestExpiryLocked()
 	}
 	ap.mu.Unlock()
 	return batches

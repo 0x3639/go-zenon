@@ -2617,7 +2617,9 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 		)
 		preAnchorActive := sunsetAnchor.Enabled && curH < sunsetAnchor.Height &&
 			(preAnchorRewound || stage.len() > 0 || sunsetAnchor.Height-curH <= MaxPreAnchorHoldSpan)
-		canSubmit := imp != nil && !importDeferred && len(imp.readyCh) < cap(imp.readyCh) && (d.originVerified || inFlightChunks == 0)
+		canSubmit := imp != nil && !importDeferred && len(imp.readyCh) < cap(imp.readyCh) &&
+			(d.originVerified || inFlightChunks == 0) &&
+			(!preAnchorActive || inFlightChunks == 0)
 		if canSubmit {
 			takeLimit := MaxBlockProcess - stage.len()
 			if preAnchorActive {
@@ -2776,6 +2778,12 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 
 				if rewindToHeight {
 					preAnchorRewound = true
+					if imp != nil {
+						imp.stop()
+					}
+					inFlightChunks = 0
+					submitted = nil
+					deferredUntil = time.Time{}
 					recoveryForkHH = types.HashHeight{}
 					recoveryPrevHash = types.ZeroHash
 					recoveryExpectedH = 0
@@ -2785,12 +2793,18 @@ func (d *Downloader) SynchroniseWith(ctx context.Context, origin SyncPeer) error
 					d.mu.Lock()
 					d.clearSessionQueuesLocked()
 					d.preAnchorRewound = true
+					d.stagedFromH = 0
+					d.stagedThroughH = 0
 					d.originVerified = false
 					d.originHeaderTimeouts = 0
 					d.originEmptyRetryAt = time.Time{}
 					d.nextHeaderH = 2
 					d.sessionProgress = d.clock.Now()
 					d.mu.Unlock()
+					imp = d.startSessionImporter(ctx)
+					if d.cfg.CurrentHead != nil {
+						curHash, curH = d.cfg.CurrentHead()
+					}
 					continue
 				}
 

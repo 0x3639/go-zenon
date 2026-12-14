@@ -175,6 +175,49 @@ func (f sporkEntryFast) activeAt(height uint64) bool {
 	return height > 1 && f.activated && f.enfHeight <= height && (f.activatedAt == 0 || f.activatedAt <= height)
 }
 
+func defaultMaskSporkIDs() [11]types.Hash {
+	return [11]types.Hash{
+		types.AcceleratorSpork,
+		types.BridgeAndLiquiditySpork,
+		types.HtlcSpork,
+		types.DynamicPlasmaSpork,
+		types.PtlcSpork,
+		types.StateRootSpork,
+		types.PQAccountsSpork,
+		types.MomentumMahiPQSpork,
+		types.ProofFirstZenoSpork,
+		types.BitcoinAndEdgeSpork,
+		types.LegacyCryptoSunsetSpork,
+	}
+}
+
+func maskSporkIDsFromParams(params *common.ProtocolParams) [11]types.Hash {
+	ids := defaultMaskSporkIDs()
+	if params == nil {
+		return ids
+	}
+	cfg := params.Config()
+	override := [11]types.Hash{
+		types.Hash(cfg.AcceleratorSporkID),
+		types.Hash(cfg.BridgeAndLiquiditySporkID),
+		types.Hash(cfg.HtlcSporkID),
+		types.Hash(cfg.DynamicPlasmaSporkID),
+		types.Hash(cfg.PtlcSporkID),
+		types.Hash(cfg.StateRootSporkID),
+		types.Hash(cfg.PQAccountsSporkID),
+		types.Hash(cfg.MomentumMahiPQSporkID),
+		types.Hash(cfg.ProofFirstZenoSporkID),
+		types.Hash(cfg.BitcoinAndEdgeSporkID),
+		types.Hash(cfg.LegacyCryptoSunsetSporkID),
+	}
+	for i, id := range override {
+		if id != types.ZeroHash {
+			ids[i] = id
+		}
+	}
+	return ids
+}
+
 // sporkSnapshot is an immutable point-in-time snapshot published via atomic.Pointer
 // so concurrent readers perform lock-free O(1) spork lookups with exact frontier
 // (Height, Hash) MVCC verification.
@@ -187,17 +230,8 @@ type sporkSnapshot struct {
 	fullHistoryKnown      bool                  // true when index observed from genesis/height<=1 or populated via ChainCache
 	hasPostActivationEdit bool                  // defensive flag for synthetic tests mutating an already-activated spork
 	hasSporkDelete        bool                  // defensive flag for synthetic tests deleting a spork key
-	accel                 sporkEntryFast
-	bridgeLiq             sporkEntryFast
-	htlc                  sporkEntryFast
-	dynPlasma             sporkEntryFast
-	ptlc                  sporkEntryFast
-	stateRoot             sporkEntryFast
-	pqAccounts            sporkEntryFast
-	momentumMahiPQ        sporkEntryFast
-	proofFirstZeno        sporkEntryFast
-	bitcoinAndEdge        sporkEntryFast
-	legacyCryptoSunset    sporkEntryFast
+	maskIDs               [11]types.Hash
+	fast                  [11]sporkEntryFast
 }
 
 func newSporkSnapshot(
@@ -208,6 +242,7 @@ func newSporkSnapshot(
 	fullHistoryKnown bool,
 	hasPostActivationEdit bool,
 	hasSporkDelete bool,
+	maskIDs [11]types.Hash,
 ) *sporkSnapshot {
 	clonedMap := make(map[types.Hash]SporkRecord, len(byID))
 	recs := make([]SporkRecord, 0, len(byID))
@@ -218,8 +253,7 @@ func newSporkSnapshot(
 			clonedAct[id] = h
 		}
 	}
-	var accel, bridgeLiq, htlc, dynPlasma, ptlc sporkEntryFast
-	var stateRoot, pqAccounts, momentumMahiPQ, proofFirstZeno, bitcoinAndEdge, legacyCryptoSunset sporkEntryFast
+	var fast [11]sporkEntryFast
 	useLandingFast := !hasPostActivationEdit && !hasSporkDelete
 	for id, rec := range byID {
 		clonedMap[id] = rec
@@ -229,29 +263,10 @@ func newSporkSnapshot(
 			landH = clonedAct[id]
 		}
 		fe := sporkEntryFast{activated: rec.Activated, enfHeight: rec.EnforcementHeight, activatedAt: landH}
-		switch id {
-		case types.AcceleratorSpork:
-			accel = fe
-		case types.BridgeAndLiquiditySpork:
-			bridgeLiq = fe
-		case types.HtlcSpork:
-			htlc = fe
-		case types.DynamicPlasmaSpork:
-			dynPlasma = fe
-		case types.PtlcSpork:
-			ptlc = fe
-		case types.StateRootSpork:
-			stateRoot = fe
-		case types.PQAccountsSpork:
-			pqAccounts = fe
-		case types.MomentumMahiPQSpork:
-			momentumMahiPQ = fe
-		case types.ProofFirstZenoSpork:
-			proofFirstZeno = fe
-		case types.BitcoinAndEdgeSpork:
-			bitcoinAndEdge = fe
-		case types.LegacyCryptoSunsetSpork:
-			legacyCryptoSunset = fe
+		for i, mid := range maskIDs {
+			if id == mid {
+				fast[i] = fe
+			}
 		}
 	}
 	slices.SortFunc(recs, func(a, b SporkRecord) int {
@@ -266,17 +281,8 @@ func newSporkSnapshot(
 		fullHistoryKnown:      fullHistoryKnown,
 		hasPostActivationEdit: hasPostActivationEdit,
 		hasSporkDelete:        hasSporkDelete,
-		accel:                 accel,
-		bridgeLiq:             bridgeLiq,
-		htlc:                  htlc,
-		dynPlasma:             dynPlasma,
-		ptlc:                  ptlc,
-		stateRoot:             stateRoot,
-		pqAccounts:            pqAccounts,
-		momentumMahiPQ:        momentumMahiPQ,
-		proofFirstZeno:        proofFirstZeno,
-		bitcoinAndEdge:        bitcoinAndEdge,
-		legacyCryptoSunset:    legacyCryptoSunset,
+		maskIDs:               maskIDs,
+		fast:                  fast,
 	}
 }
 
@@ -298,29 +304,10 @@ func (s *sporkSnapshot) isActiveAt(height uint64, id types.Hash) bool {
 	if height <= 1 {
 		return false
 	}
-	switch id {
-	case types.AcceleratorSpork:
-		return s.accel.activeAt(height)
-	case types.BridgeAndLiquiditySpork:
-		return s.bridgeLiq.activeAt(height)
-	case types.HtlcSpork:
-		return s.htlc.activeAt(height)
-	case types.DynamicPlasmaSpork:
-		return s.dynPlasma.activeAt(height)
-	case types.PtlcSpork:
-		return s.ptlc.activeAt(height)
-	case types.StateRootSpork:
-		return s.stateRoot.activeAt(height)
-	case types.PQAccountsSpork:
-		return s.pqAccounts.activeAt(height)
-	case types.MomentumMahiPQSpork:
-		return s.momentumMahiPQ.activeAt(height)
-	case types.ProofFirstZenoSpork:
-		return s.proofFirstZeno.activeAt(height)
-	case types.BitcoinAndEdgeSpork:
-		return s.bitcoinAndEdge.activeAt(height)
-	case types.LegacyCryptoSunsetSpork:
-		return s.legacyCryptoSunset.activeAt(height)
+	for i, mid := range s.maskIDs {
+		if id == mid {
+			return s.fast[i].activeAt(height)
+		}
 	}
 	rec, ok := s.byID[id]
 	if !ok || !IsSporkEnforcedAt(rec.Activated, rec.EnforcementHeight, height) {
@@ -339,17 +326,17 @@ func (s *sporkSnapshot) maskAt(height uint64) uint64 {
 		return 0
 	}
 	return common.SporkVariantKey64(
-		s.accel.activeAt(height),
-		s.bridgeLiq.activeAt(height),
-		s.htlc.activeAt(height),
-		s.dynPlasma.activeAt(height),
-		s.ptlc.activeAt(height),
-		s.stateRoot.activeAt(height),
-		s.pqAccounts.activeAt(height),
-		s.momentumMahiPQ.activeAt(height),
-		s.proofFirstZeno.activeAt(height),
-		s.bitcoinAndEdge.activeAt(height),
-		s.legacyCryptoSunset.activeAt(height),
+		s.fast[0].activeAt(height),
+		s.fast[1].activeAt(height),
+		s.fast[2].activeAt(height),
+		s.fast[3].activeAt(height),
+		s.fast[4].activeAt(height),
+		s.fast[5].activeAt(height),
+		s.fast[6].activeAt(height),
+		s.fast[7].activeAt(height),
+		s.fast[8].activeAt(height),
+		s.fast[9].activeAt(height),
+		s.fast[10].activeAt(height),
 	)
 }
 
@@ -399,6 +386,7 @@ type sporkHeightHash struct {
 // Lock rank: L6 (leaf). Readers are completely lock-free via atomic.Pointer.
 type SporkIndex struct {
 	implemented map[types.Hash]bool // immutable after construction
+	maskIDs     [11]types.Hash      // immutable 64-bit SporkMask slot IDs after construction
 	snap        atomic.Pointer[sporkSnapshot]
 
 	mu                    sync.RWMutex
@@ -459,6 +447,7 @@ func (idx *SporkIndex) Clone() *SporkIndex {
 	}
 	cp := &SporkIndex{
 		implemented:           implCopy,
+		maskIDs:               idx.maskIDs,
 		baseHeight:            idx.baseHeight,
 		baseHash:              idx.baseHash,
 		height:                idx.height,
@@ -476,15 +465,19 @@ func (idx *SporkIndex) Clone() *SporkIndex {
 }
 
 // NewSporkIndex constructs an empty SporkIndex configured with the implemented
-// spork registry from params (defaulting to common.AlphanetParams() when nil).
+// spork registry and 64-bit mask slot IDs from params (defaulting to common.AlphanetParams() when nil).
 func NewSporkIndex(params *common.ProtocolParams) *SporkIndex {
-	return NewSporkIndexWithImplemented(ImplementedSporksMapFromParams(params))
+	return newSporkIndexWithMaskIDs(ImplementedSporksMapFromParams(params), maskSporkIDsFromParams(params))
 }
 
 // NewSporkIndexWithImplemented constructs an empty SporkIndex with an explicit
 // custom set of implemented spork IDs (cloned defensively so caller mutations
 // cannot affect the index).
 func NewSporkIndexWithImplemented(implemented map[types.Hash]bool) *SporkIndex {
+	return newSporkIndexWithMaskIDs(implemented, defaultMaskSporkIDs())
+}
+
+func newSporkIndexWithMaskIDs(implemented map[types.Hash]bool, maskIDs [11]types.Hash) *SporkIndex {
 	implCopy := make(map[types.Hash]bool, len(implemented))
 	for id, ok := range implemented {
 		if ok {
@@ -493,12 +486,33 @@ func NewSporkIndexWithImplemented(implemented map[types.Hash]bool) *SporkIndex {
 	}
 	idx := &SporkIndex{
 		implemented:      implCopy,
+		maskIDs:          maskIDs,
 		current:          make(map[types.Hash]SporkRecord),
 		activatedAt:      make(map[types.Hash]uint64),
 		fullHistoryKnown: true,
 	}
-	idx.snap.Store(newSporkSnapshot(0, types.ZeroHash, nil, nil, true, false, false))
+	idx.snap.Store(newSporkSnapshot(0, types.ZeroHash, nil, nil, true, false, false, maskIDs))
 	return idx
+}
+
+// MaskSporkIDs returns the 11 configured spork IDs governing idx's 64-bit SporkMask slots.
+func (idx *SporkIndex) MaskSporkIDs() [11]types.Hash {
+	if idx == nil {
+		return defaultMaskSporkIDs()
+	}
+	return idx.maskIDs
+}
+
+// MatchesMaskParams reports whether idx's 11 SporkMask slot IDs match params.
+// A nil params indicates no caller override and always matches idx's configured IDs.
+func (idx *SporkIndex) MatchesMaskParams(params *common.ProtocolParams) bool {
+	if idx == nil {
+		return false
+	}
+	if params == nil {
+		return true
+	}
+	return idx.maskIDs == maskSporkIDsFromParams(params)
 }
 
 // Height returns the highest momentum height currently reflected by idx.
@@ -625,6 +639,7 @@ func (idx *SporkIndex) PopulateActivatedHeightsFromCache(cc *cache.ChainCache) e
 		idx.fullHistoryKnown,
 		idx.hasPostActivationEdit,
 		idx.hasSporkDelete,
+		idx.maskIDs,
 	))
 	return nil
 }
@@ -841,19 +856,7 @@ func (idx *SporkIndex) SporkMaskForFrontierAtHeight(frontier types.HashHeight, e
 		}
 	}
 	if evalHeight < frontier.Height {
-		ids := [11]types.Hash{
-			types.AcceleratorSpork,
-			types.BridgeAndLiquiditySpork,
-			types.HtlcSpork,
-			types.DynamicPlasmaSpork,
-			types.PtlcSpork,
-			types.StateRootSpork,
-			types.PQAccountsSpork,
-			types.MomentumMahiPQSpork,
-			types.ProofFirstZenoSpork,
-			types.BitcoinAndEdgeSpork,
-			types.LegacyCryptoSunsetSpork,
-		}
+		ids := idx.maskIDs
 		var vals [11]bool
 		for i, id := range ids {
 			act, ok := idx.IsSporkActiveAtHistoricalHeight(frontier, evalHeight, id)
@@ -1063,6 +1066,7 @@ func (idx *SporkIndex) ApplyPatch(height uint64, patch *storage.Patch) error {
 		idx.fullHistoryKnown,
 		idx.hasPostActivationEdit,
 		idx.hasSporkDelete,
+		idx.maskIDs,
 	))
 	return nil
 }
@@ -1150,6 +1154,7 @@ func (idx *SporkIndex) unwindLocked(targetHeight uint64) {
 			idx.fullHistoryKnown,
 			idx.hasPostActivationEdit,
 			idx.hasSporkDelete,
+			idx.maskIDs,
 		))
 		return
 	}
@@ -1301,7 +1306,7 @@ func (idx *SporkIndex) rebuildFromReaderWithHash(r storage.KVReader, height uint
 	idx.hasSporkDelete = false
 	idx.history = nil
 	idx.recentHashes = nil
-	idx.snap.Store(newSporkSnapshot(height, hash, rebuilt, actMap, fullHist, false, false))
+	idx.snap.Store(newSporkSnapshot(height, hash, rebuilt, actMap, fullHist, false, false, idx.maskIDs))
 	return nil
 }
 

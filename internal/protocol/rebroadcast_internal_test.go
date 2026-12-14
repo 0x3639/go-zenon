@@ -1,15 +1,19 @@
 package protocol
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"testing"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
 	"github.com/0x3639/go-zenon-v1/internal/common"
+	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/nom"
+	"github.com/0x3639/go-zenon-v1/internal/p2p"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/storage"
+	"github.com/0x3639/go-zenon-v1/internal/storage/smt"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/supervisor"
 )
@@ -389,5 +393,162 @@ func TestPreverifyGossipTxBatchPreScreensSpamDedupsByHashAndRespectsSem(t *testi
 	_ = pm.preverifyGossipTxBatch(context.Background(), good)
 	if len(pm.gossipPreverifySem) != 0 {
 		t.Fatalf("semaphore leaked slots after preverify: len=%d, want 0", len(pm.gossipPreverifySem))
+	}
+}
+
+func TestTier3_RebroadcastPassLimitsSpork10AndBatchByteSplitting(t *testing.T) {
+	t.Parallel()
+
+	eng := storage.NewMemEngine()
+	defer eng.Close()
+	vs, err := storage.NewVersionedStore(eng, storage.DefaultVersionedOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vs.Close()
+
+	params, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.Phase1ASporksEnabled = true
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := params.Config()
+	sporkIdx := chain.NewSporkIndex(params)
+	ap := chain.NewAccountPool(vs)
+	mp, err := chain.NewMomentumPool(chain.MomentumPoolConfig{
+		NomStore:    vs,
+		AccountPool: ap,
+		SporkIndex:  sporkIdx,
+		Params:      params,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mp.Close()
+
+	p1 := storage.NewPatch()
+	for _, sp := range []struct {
+		id   types.Hash
+		name string
+		enfH uint64
+	}{
+		{types.DynamicPlasmaSpork, "dp", 0},
+		{types.Hash(cfg.StateRootSporkID), "sr", 2},
+		{types.Hash(cfg.PQAccountsSporkID), "pq", 3},
+	} {
+		raw, sErr := chain.SporkRecord{ID: sp.id, Name: sp.name, Description: sp.name, Activated: true, EnforcementHeight: sp.enfH}.EncodeABI()
+		if sErr != nil {
+			t.Fatal(sErr)
+		}
+		k := chain.NomSporkKey(sp.id)
+		p1.Put(k[:], raw)
+	}
+	m1 := &nom.Momentum{Version: 1, ChainIdentifier: params.ChainIdentifier(), Height: 1, TimestampUnix: 1_700_000_000}
+	m1.Hash = m1.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m1},
+		Changes:  p1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// At frontier H=1 (nextHeight=2, before PQAccountsSpork at H=3): default maxBytes == 256 KiB.
+	ms1, rel1 := mp.GetFrontierMomentumStore()
+	_, _, bytesPrePQ := rebroadcastPassLimits(ms1, params, true)
+	rel1()
+	if bytesPrePQ != MaxRebroadcastBytesPerPass {
+		t.Fatalf("pre-Spork10 rebroadcastPassLimits maxBytes = %d, want %d", bytesPrePQ, MaxRebroadcastBytesPerPass)
+	}
+
+	// Advance frontier to H=2 (nextHeight=3 -> SporkBitPQAccounts active -> 15M/2.5M = 6x -> byteScale = 4 -> 1 MiB!).
+	v1 := vs.AcquireView()
+	root2, err := smt.ComputeEphemeralStateRoot(v1, nil)
+	v1.Release()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m2 := &nom.Momentum{
+		Version:         3,
+		ChainIdentifier: params.ChainIdentifier(),
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   1_700_000_010,
+		NextFusionPrice: pow.MinResourcePrice,
+		NextWorkPrice:   pow.MinResourcePrice,
+		StateRoot:       root2,
+	}
+	m2.Hash = m2.ComputeHash()
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  storage.NewPatch(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ms2, rel2 := mp.GetFrontierMomentumStore()
+	perAcct, perPass, bytesPostPQ := rebroadcastPassLimits(ms2, params, true)
+	rel2()
+	if bytesPostPQ != 4*MaxRebroadcastBytesPerPass || perPass <= MaxRebroadcastBlocksPerPass || perAcct <= MaxRebroadcastBlocksPerAccount {
+		t.Fatalf("post-Spork10 rebroadcastPassLimits = (%d, %d, %d), want scaled (>%d, >%d, %d)",
+			perAcct, perPass, bytesPostPQ, MaxRebroadcastBlocksPerAccount, MaxRebroadcastBlocksPerPass, 4*MaxRebroadcastBytesPerPass)
+	}
+
+	// Verify rebroadcastTxsWithDelivery splits <= 64 blocks whose combined RLP exceeds 512 KiB
+	// into multiple <= TxBroadcastMaxBatchBytes frames while recording all delivered hashes!
+	sup := supervisor.NewSupervisor(supervisor.SupervisorConfig{Params: params})
+	mvm := supervisor.NewMomentumVM(sup)
+	pm, err := NewProtocolManager(ManagerConfig{
+		MomentumPool:                           mp,
+		NomStore:                               vs,
+		AccountPool:                            ap,
+		Supervisor:                             sup,
+		MomentumVM:                             mvm,
+		Params:                                 params,
+		TxBroadcastFlushWindow:                 -1,
+		InsecureSkipSealVerificationForTesting: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pid p2p.NodeID
+	pid[0] = 0x91
+	pp := NewProtocolPeer(&stubPeer{id: pid, addr: "198.51.100.91:35995"}, noopRW{}, nil)
+	pm.peerSetMu.Lock()
+	pm.peers[pid] = pp
+	pm.peerSetMu.Unlock()
+
+	blocks := make([]*nom.AccountBlock, 12) // 12 * ~60 KiB = ~720 KiB (> 512 KiB, <= 64 blocks!)
+	for i := range blocks {
+		blk := makeInternalV2UserBlock(byte(0x20 + i))
+		blk.Height = uint64(i + 1)
+		blk.ProofWitness = append([]byte{crypto.AlgProofWHIRSha3V1}, bytes.Repeat([]byte{byte(i + 1)}, 60*1024)...)
+		blk.Hash = blk.ComputeHash()
+		blocks[i] = blk
+	}
+
+	sentPeers, delivered := pm.rebroadcastTxsWithDelivery(blocks, true)
+	if sentPeers != 1 || len(delivered) != len(blocks) {
+		t.Fatalf("rebroadcastTxsWithDelivery = (sentPeers=%d, delivered=%d), want (1, %d)", sentPeers, len(delivered), len(blocks))
+	}
+	frameCount := 0
+	decodedTotal := 0
+	for {
+		msg, ok := pp.Queue().Pop()
+		if !ok {
+			break
+		}
+		frameCount++
+		if len(msg.Payload) > TxBroadcastMaxBatchBytes {
+			t.Fatalf("frame %d payload = %d bytes > TxBroadcastMaxBatchBytes (%d)", frameCount, len(msg.Payload), TxBroadcastMaxBatchBytes)
+		}
+		dec, dErr := DecodeTxMsg(msg.Payload)
+		if dErr != nil {
+			t.Fatalf("DecodeTxMsg(frame %d): %v", frameCount, dErr)
+		}
+		decodedTotal += len(dec)
+	}
+	if frameCount < 2 || decodedTotal != len(blocks) {
+		t.Fatalf("emitted %d frames with %d decoded txs, want >= 2 frames and %d txs", frameCount, decodedTotal, len(blocks))
 	}
 }

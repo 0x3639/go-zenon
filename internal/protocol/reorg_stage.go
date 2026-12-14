@@ -290,6 +290,14 @@ func (s *reorgStage) takeChunk(maxBlocks int) ([]readyBlock, error) {
 		s.seqCount--
 		out = append(out, rb)
 	}
+	if len(s.blocks) == 0 && s.seqCount == 0 {
+		s.seqStart = 0
+		s.seqReadOff = 0
+		s.fileEnd = 0
+		if s.file != nil {
+			_ = s.file.Truncate(0)
+		}
+	}
 	return out, nil
 }
 

@@ -328,7 +328,7 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 		params:      params,
 	}
 	if cfg.AccountPool != nil {
-		cfg.AccountPool.attachMomentumHelpersWithHeaderCache(sporkIdx, cfg.ChainCache, &mp.rollbackSeq, &mp.frontierHdrCache)
+		cfg.AccountPool.attachMomentumHelpersWithParams(sporkIdx, cfg.ChainCache, &mp.rollbackSeq, &mp.frontierHdrCache, params)
 	}
 	if cfg.AccountPool != nil && cfg.AccountPool.UncommittedBlockCount() > 0 {
 		mp.accountPoolNeedsPrune.Store(true)
@@ -1411,6 +1411,78 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 			return reject(err, true)
 		}
 	}
+	resolvedItems := items
+	if mp.stateTree != nil {
+		simInit, simH, simRoot := mp.stateTree.Frontier()
+		var (
+			sess     *smt.StagingSession
+			parentOv *storage.FlatOverlay
+			copied   bool
+		)
+		ensureSessionUpTo := func(targetIdx int) {
+			if sess != nil {
+				return
+			}
+			sess = mp.stateTree.NewStagingSession()
+			parentOv = storage.NewFlatOverlay(preView, nil, nil)
+			for j := 0; j < targetIdx; j++ {
+				if resolvedItems[j].StagedSMT != nil && isStateRootActiveAt(mp.sporkIdx, resolvedItems[j].Detailed.Momentum.Height) {
+					sess.RecordStaged(resolvedItems[j].StagedSMT)
+				}
+				applyPatchToOverlay(parentOv, resolvedItems[j].FullPatch)
+			}
+		}
+		for idx, item := range items {
+			m := item.Detailed.Momentum
+			if !isStateRootActiveAt(mp.sporkIdx, m.Height) {
+				if parentOv != nil {
+					applyPatchToOverlay(parentOv, item.FullPatch)
+				}
+				continue
+			}
+			applicable := item.StagedSMT != nil &&
+				((!simInit && item.StagedSMT.FromInit() && item.StagedSMT.BaseRoot() == smt.EmptyHash) ||
+					(simInit && !item.StagedSMT.FromInit() && simH+1 == m.Height && simRoot == item.StagedSMT.BaseRoot()))
+			if applicable {
+				if m.Version >= 3 && item.StagedSMT.NextRoot() != m.StateRoot {
+					return reject(fmt.Errorf("chain: staged smt-v1 root %s != momentum %d StateRoot %s",
+						item.StagedSMT.NextRoot(), m.Height, m.StateRoot), true)
+				}
+				if sess != nil {
+					sess.RecordStaged(item.StagedSMT)
+					applyPatchToOverlay(parentOv, item.FullPatch)
+				}
+				simInit = true
+				simH = m.Height
+				simRoot = item.StagedSMT.NextRoot()
+				continue
+			}
+			// Missing or inapplicable StagedSMT: privately restage in RAM over
+			// preView + prior batch patches before bc.Commit() so a later
+			// mismatched StateRoot can never escape precommit validation.
+			ensureSessionUpTo(idx)
+			parentHasSR := simInit && simH+1 == m.Height
+			restaged, nextRoot, sErr := sess.StageTransition(parentHasSR, simRoot, &overlayKVReader{ov: parentOv}, item.FullPatch)
+			if sErr != nil {
+				return reject(sErr, true)
+			}
+			if m.Version >= 3 && nextRoot != m.StateRoot {
+				return reject(fmt.Errorf("chain: restaged smt-v1 root %s != momentum %d StateRoot %s",
+					nextRoot, m.Height, m.StateRoot), true)
+			}
+			if !copied {
+				resolvedItems = make([]CoalescedMomentumItem, len(items))
+				copy(resolvedItems, items)
+				copied = true
+			}
+			resolvedItems[idx].StagedSMT = restaged
+			sess.RecordStaged(restaged)
+			applyPatchToOverlay(parentOv, item.FullPatch)
+			simInit = true
+			simH = m.Height
+			simRoot = nextRoot
+		}
+	}
 
 	// Step 4: canonical publication.
 	if err := bc.Commit(); err != nil {
@@ -1428,7 +1500,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		if postView == nil {
 			postErr = ErrMomentumPoolClosed
 		} else {
-			postErr = mp.extRevIdx.ApplyCoalescedView(items, postView)
+			postErr = mp.extRevIdx.ApplyCoalescedView(resolvedItems, postView)
 			postView.Release()
 		}
 	}
@@ -1437,7 +1509,7 @@ func (mp *MomentumPool) CommitCoalescedBatch(
 		if postView == nil {
 			postErr = ErrMomentumPoolClosed
 		} else {
-			postErr = mp.commitCoalescedStateTreeLocked(items, postView)
+			postErr = mp.commitCoalescedStateTreeLocked(resolvedItems, postView)
 			postView.Release()
 		}
 	}
@@ -1719,17 +1791,28 @@ func (mp *MomentumPool) rollbackNomAndIndexesLocked() error {
 	if err := mp.nomStore.Pop(); err != nil {
 		return err
 	}
+	mp.frontierHdrCache.Store(nil)
 	view := mp.nomStore.AcquireView()
 	if view == nil {
 		return storage.ErrClosed
 	}
 	defer view.Release()
-	sporkErr := mp.sporkIdx.RollbackToView(view)
+	frontier := types.HashHeight{Hash: view.Hash, Height: view.Height}
 	delegErr := mp.delegIdx.RollbackToView(view)
-	timeErr := mp.timeIdx.ResyncTo(view, types.HashHeight{Hash: view.Hash, Height: view.Height})
+	timeErr := mp.timeIdx.ResyncTo(view, frontier)
 	mp.extRevIdx.RollbackToHash(view.Height, view.Hash)
-	smtErr := reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, view)
-	return errors.Join(sporkErr, delegErr, timeErr, smtErr)
+	cacheErr := mp.resyncChainCacheLocked(frontier)
+	var sporkErr error
+	if cacheErr == nil {
+		sporkErr = mp.resyncSporkIndexLocked(view)
+	} else {
+		sporkErr = mp.sporkIdx.RollbackToView(view)
+	}
+	var smtErr error
+	if sporkErr == nil {
+		smtErr = reconcileStateTreeToView(mp.stateTree, mp.sporkIdx, view)
+	}
+	return errors.Join(delegErr, timeErr, cacheErr, sporkErr, smtErr)
 }
 
 // rollbackCoalescedBatchLocked reverts a coalesced batch that bc.Commit() has

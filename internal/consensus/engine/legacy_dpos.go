@@ -350,6 +350,19 @@ func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *no
 		return ErrMProducerInvalid
 	}
 
+	var incMask uint64
+	if m.Height > 1 {
+		incMask, err = parent.SporkMaskAtHeight(m.Height, e.effectiveParams())
+		if err != nil {
+			return err
+		}
+		isStateRootAtInc := incMask&common.SporkBitStateRoot != 0
+		if (m.Version >= 3) != isStateRootAtInc {
+			return fmt.Errorf("%w: momentum version %d invalid for StateRootActive=%v at height %d",
+				ErrMProducerInvalid, m.Version, isStateRootAtInc, m.Height)
+		}
+	}
+
 	if m.Version < 3 {
 		if types.PubKeyToAddress(m.PublicKey) != expectedProducer {
 			return ErrMProducerInvalid
@@ -357,13 +370,6 @@ func (e *LegacyDposV1) VerifyMomentumProducer(parent *chain.MomentumStore, m *no
 		return nil
 	}
 
-	var incMask uint64
-	if m.Height > 1 {
-		incMask, err = parent.SporkMaskAtHeight(m.Height, e.effectiveParams())
-		if err != nil {
-			return err
-		}
-	}
 	isPQAtInc := incMask&common.SporkBitPQAccounts != 0
 	isSunsetAtInc := incMask&common.SporkBitLegacyCryptoSunset != 0
 

@@ -156,6 +156,12 @@ func (e *announceEntry) removeAlternate(peer p2p.NodeID) bool {
 	return false
 }
 
+type deferredFallbackEntry struct {
+	id    uint64
+	since time.Time
+	peers []p2p.NodeID
+}
+
 // sendItem is one hash waiting to be requested, with the generation token of
 // the entry it was scheduled for.
 type sendItem struct {
@@ -232,10 +238,18 @@ type Fetcher struct {
 	mu     sync.Mutex
 	queued []fetchedBlock
 	// queuedByHash maps each queued momentum, and the one being imported, to
-	// its height.
-	queuedByHash   map[types.Hash]uint64
-	peerHeadCounts map[peerHeadKey]int
-	announces      map[types.Hash]*announceEntry
+	// its height; queuedOrigins maps it to its delivering origin peer,
+	// queuedFallbacks remembers up to FetcherMaxAnnouncersPerHash backup peers
+	// (with 0 announcesByPr charge while parked) if import rejects the body, and
+	// deferredFallbacks retains backup peers that were temporarily at their
+	// FetcherMaxAnnouncesPerPeer cap when rejection happened until a slot frees
+	// or FetcherAnnounceFetchTimeout elapses.
+	queuedByHash      map[types.Hash]uint64
+	queuedOrigins     map[types.Hash]p2p.NodeID
+	queuedFallbacks   map[types.Hash][]p2p.NodeID
+	deferredFallbacks map[types.Hash]*deferredFallbackEntry
+	peerHeadCounts    map[peerHeadKey]int
+	announces         map[types.Hash]*announceEntry
 	// announcesByPr counts, per peer, the tracked hashes for which the peer
 	// is the current or an alternate announcer.
 	announcesByPr map[p2p.NodeID]int
@@ -272,15 +286,18 @@ func NewFetcher(cfg FetcherConfig) *Fetcher {
 		clk = common.RealClock{}
 	}
 	return &Fetcher{
-		cfg:            cfg,
-		clock:          clk,
-		queuedByHash:   make(map[types.Hash]uint64, 64),
-		peerHeadCounts: make(map[peerHeadKey]int, 64),
-		announces:      make(map[types.Hash]*announceEntry, 128),
-		announcesByPr:  make(map[p2p.NodeID]int, 32),
-		sends:          make(map[p2p.NodeID]*peerSends, 16),
-		notify:         make(chan struct{}, 1),
-		sendWake:       make(chan struct{}, 1),
+		cfg:               cfg,
+		clock:             clk,
+		queuedByHash:      make(map[types.Hash]uint64, 64),
+		queuedOrigins:     make(map[types.Hash]p2p.NodeID, 64),
+		queuedFallbacks:   make(map[types.Hash][]p2p.NodeID, 64),
+		deferredFallbacks: make(map[types.Hash]*deferredFallbackEntry, 16),
+		peerHeadCounts:    make(map[peerHeadKey]int, 64),
+		announces:         make(map[types.Hash]*announceEntry, 128),
+		announcesByPr:     make(map[p2p.NodeID]int, 32),
+		sends:             make(map[p2p.NodeID]*peerSends, 16),
+		notify:            make(chan struct{}, 1),
+		sendWake:          make(chan struct{}, 1),
 	}
 }
 
@@ -296,6 +313,7 @@ func (f *Fetcher) Start(ctx context.Context) {
 	f.mu.Lock()
 	f.stopped = false
 	f.started = true
+	f.promoteDeferredFallbacksLocked(f.clock.Now())
 	// Requests scheduled while the Fetcher was stopped were queued but not
 	// listed for a sender. List their peers now, oldest request first.
 	var waiting []p2p.NodeID
@@ -398,11 +416,18 @@ func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested
 	}
 	m := dm.Momentum
 	if f.cfg.HasMomentum != nil && f.cfg.HasMomentum(m.Hash) {
+		now := f.clock.Now()
 		f.mu.Lock()
+		delete(f.deferredFallbacks, m.Hash)
+		promoted := false
 		if ent, ok := f.announces[m.Hash]; ok {
 			f.forgetLocked(m.Hash, ent)
+			promoted = f.promoteDeferredFallbacksLocked(now)
 		}
 		f.mu.Unlock()
+		if promoted {
+			f.kickSends()
+		}
 		return false, nil
 	}
 
@@ -444,13 +469,36 @@ func (f *Fetcher) enqueue(origin p2p.NodeID, dm *nom.DetailedMomentum, requested
 		return false, ErrFetcherChildCapPerPr
 	}
 
+	now := f.clock.Now()
 	f.queued = append(f.queued, fetchedBlock{origin: origin, dm: dm})
 	f.queuedByHash[m.Hash] = m.Height
+	f.queuedOrigins[m.Hash] = origin
 	f.peerHeadCounts[key]++
+	if df, ok := f.deferredFallbacks[m.Hash]; ok {
+		if df != nil && now.Sub(df.since) < FetcherAnnounceFetchTimeout {
+			for _, p := range df.peers {
+				f.recordQueuedFallbackLocked(m.Hash, p)
+			}
+		}
+		delete(f.deferredFallbacks, m.Hash)
+	}
+	promoted := false
 	if ent, ok := f.announces[m.Hash]; ok {
+		start := ent.next - 1
+		if now.Sub(ent.since) >= FetcherAnnounceFetchTimeout {
+			start = ent.next
+		}
+		for _, p := range ent.peers[start:] {
+			f.recordQueuedFallbackLocked(m.Hash, p)
+		}
 		f.forgetLocked(m.Hash, ent)
+		promoted = f.promoteDeferredFallbacksLocked(now)
 	}
 	f.mu.Unlock()
+
+	if promoted {
+		f.kickSends()
+	}
 
 	f.signal()
 	return true, nil
@@ -501,20 +549,21 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 	}
 
 	var (
-		created    []sendItem // entries this call created, on their first attempt
-		joined     []sendItem // entries this call added peerID to as an alternate
-		candidates []types.Hash
-		known      []bool
-		seen       map[types.Hash]struct{}
-		next       int  // index of the first hash not yet inspected
-		kick       bool // an expired request was handed to its next announcer
+		created        []sendItem   // entries this call created, on their first attempt
+		joined         []sendItem   // entries this call added peerID to as an alternate
+		fallbacksAdded []types.Hash // queued hashes this call parked peerID on as fallback
+		candidates     []types.Hash
+		known          []bool
+		seen           map[types.Hash]struct{}
+		next           int  // index of the first hash not yet inspected
+		kick           bool // an expired request was handed to its next announcer
 	)
 	for next < len(hashes) {
 		// Phase 1: cheap in-memory filtering under f.mu.
 		now := f.clock.Now()
 		f.mu.Lock()
 		if f.stopped {
-			f.undoNotifyLocked(peerID, created, joined, now)
+			f.undoNotifyLocked(peerID, created, joined, fallbacksAdded, now)
 			f.mu.Unlock()
 			return 0
 		}
@@ -523,12 +572,23 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		}
 		room := FetcherMaxAnnouncesPerPeer - f.announcesByPr[peerID]
 		candidates = candidates[:0]
-		for len(candidates) < room && next < len(hashes) {
+		for next < len(hashes) {
 			h := hashes[next]
-			next++
 			if h == types.ZeroHash {
+				next++
 				continue
 			}
+			if _, queued := f.queuedByHash[h]; queued {
+				next++
+				if f.recordQueuedFallbackLocked(h, peerID) {
+					fallbacksAdded = append(fallbacksAdded, h)
+				}
+				continue
+			}
+			if len(candidates) >= room {
+				break
+			}
+			next++
 			ok, expired := f.announceableLocked(peerID, h, now)
 			kick = kick || expired
 			if !ok {
@@ -544,6 +604,22 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 				seen[h] = struct{}{}
 			}
 			candidates = append(candidates, h)
+		}
+		if len(candidates) == 0 && next < len(hashes) {
+			// Peer is at its charged announcement cap, so no unqueued candidate
+			// can be scheduled; still record any zero-charge queued fallbacks in
+			// the remaining tail of hashes.
+			for ; next < len(hashes); next++ {
+				h := hashes[next]
+				if h != types.ZeroHash {
+					if _, queued := f.queuedByHash[h]; queued && f.recordQueuedFallbackLocked(h, peerID) {
+						fallbacksAdded = append(fallbacksAdded, h)
+					}
+				}
+			}
+		}
+		if len(candidates) == 0 && f.promoteDeferredFallbacksLocked(now) {
+			kick = true
 		}
 		f.mu.Unlock()
 		if len(candidates) == 0 {
@@ -562,7 +638,7 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 		now = f.clock.Now()
 		f.mu.Lock()
 		if f.stopped {
-			f.undoNotifyLocked(peerID, created, joined, now)
+			f.undoNotifyLocked(peerID, created, joined, fallbacksAdded, now)
 			f.mu.Unlock()
 			return 0
 		}
@@ -570,8 +646,15 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 			if len(known) > 0 && known[i] {
 				// Canonical: nothing is charged, and a fetch still running
 				// for it has nothing left to deliver.
+				delete(f.deferredFallbacks, h)
 				if ent, tracked := f.announces[h]; tracked {
 					f.forgetLocked(h, ent)
+				}
+				continue
+			}
+			if _, queued := f.queuedByHash[h]; queued {
+				if f.recordQueuedFallbackLocked(h, peerID) {
+					fallbacksAdded = append(fallbacksAdded, h)
 				}
 				continue
 			}
@@ -585,13 +668,14 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 					kick = true
 				}
 				if f.announcesByPr[peerID] >= FetcherMaxAnnouncesPerPeer {
-					break
+					continue
 				}
 				// The sweep may have moved h on to peerID or dropped it.
 				if ok, _ = f.announceableLocked(peerID, h, now); !ok {
 					continue
 				}
 			}
+			f.removeDeferredFallbackLocked(h, peerID)
 			if ent, tracked := f.announces[h]; tracked {
 				ent.peers = append(ent.peers, peerID)
 				f.announcesByPr[peerID]++
@@ -607,6 +691,9 @@ func (f *Fetcher) Notify(peerID p2p.NodeID, hashes []types.Hash) int {
 				f.oldestSince = now
 			}
 			created = append(created, sendItem{hash: h, id: ent.id, attempt: ent.attempt})
+		}
+		if f.promoteDeferredFallbacksLocked(now) {
+			kick = true
 		}
 		f.mu.Unlock()
 	}
@@ -700,7 +787,104 @@ func (f *Fetcher) sweepExpiredLocked(now time.Time) bool {
 		oldest = now
 	}
 	f.oldestSince = oldest
+	if f.promoteDeferredFallbacksLocked(now) {
+		advanced = true
+	}
 	return advanced
+}
+
+func (f *Fetcher) removeDeferredFallbackLocked(h types.Hash, peerID p2p.NodeID) {
+	df := f.deferredFallbacks[h]
+	if df == nil {
+		return
+	}
+	for i, p := range df.peers {
+		if p == peerID {
+			df.peers = slices.Delete(df.peers, i, i+1)
+			if len(df.peers) == 0 {
+				delete(f.deferredFallbacks, h)
+			}
+			return
+		}
+	}
+}
+
+func (f *Fetcher) promoteDeferredFallbacksLocked(now time.Time) bool {
+	if len(f.deferredFallbacks) == 0 || f.stopped {
+		return false
+	}
+	type dfCand struct {
+		hash types.Hash
+		id   uint64
+	}
+	var order []dfCand
+	for h, df := range f.deferredFallbacks {
+		if df == nil || len(df.peers) == 0 || now.Sub(df.since) >= FetcherAnnounceFetchTimeout {
+			delete(f.deferredFallbacks, h)
+			continue
+		}
+		if _, queued := f.queuedByHash[h]; queued {
+			delete(f.deferredFallbacks, h)
+			continue
+		}
+		order = append(order, dfCand{hash: h, id: df.id})
+	}
+	if len(order) == 0 {
+		return false
+	}
+	slices.SortFunc(order, func(a, b dfCand) int { return cmp.Compare(a.id, b.id) })
+	scheduled := false
+	for _, c := range order {
+		df := f.deferredFallbacks[c.hash]
+		if df == nil {
+			continue
+		}
+		ent := f.announces[c.hash]
+		if ent != nil && len(ent.peers) >= FetcherMaxAnnouncersPerHash {
+			delete(f.deferredFallbacks, c.hash)
+			continue
+		}
+		var rem []p2p.NodeID
+		var newlyAdmitted []p2p.NodeID
+		for _, p := range df.peers {
+			if p.IsZero() || (ent != nil && ent.has(p)) || slices.Contains(newlyAdmitted, p) {
+				continue
+			}
+			curCount := len(newlyAdmitted)
+			if ent != nil {
+				curCount += len(ent.peers)
+			}
+			if curCount >= FetcherMaxAnnouncersPerHash {
+				break
+			}
+			if f.announcesByPr[p] >= FetcherMaxAnnouncesPerPeer {
+				rem = append(rem, p)
+				continue
+			}
+			f.announcesByPr[p]++
+			newlyAdmitted = append(newlyAdmitted, p)
+		}
+		if len(newlyAdmitted) > 0 {
+			if ent == nil {
+				f.nextEntryID++
+				ent = &announceEntry{id: f.nextEntryID, peers: newlyAdmitted, next: 1}
+				f.announces[c.hash] = ent
+				f.scheduleLocked(c.hash, ent, now)
+				if f.oldestSince.IsZero() || now.Before(f.oldestSince) {
+					f.oldestSince = now
+				}
+				scheduled = true
+			} else {
+				ent.peers = append(ent.peers, newlyAdmitted...)
+			}
+		}
+		if len(rem) == 0 || (ent != nil && len(ent.peers) >= FetcherMaxAnnouncersPerHash) {
+			delete(f.deferredFallbacks, c.hash)
+		} else {
+			df.peers = rem
+		}
+	}
+	return scheduled
 }
 
 // undoNotifyLocked takes back what a Notify call that was overtaken by Stop
@@ -709,7 +893,43 @@ func (f *Fetcher) sweepExpiredLocked(now time.Time) bool {
 // attempt), so an entry that was dropped and recorded again, or that already
 // moved on, is left alone. peerID is removed from the entries it joined.
 // f.mu must be held.
-func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem, now time.Time) {
+func (f *Fetcher) recordQueuedFallbackLocked(h types.Hash, peerID p2p.NodeID) bool {
+	if peerID.IsZero() {
+		return false
+	}
+	if _, queued := f.queuedByHash[h]; !queued {
+		return false
+	}
+	if orig, ok := f.queuedOrigins[h]; ok && orig == peerID {
+		return false
+	}
+	fb := f.queuedFallbacks[h]
+	if len(fb) >= FetcherMaxAnnouncersPerHash || slices.Contains(fb, peerID) {
+		return false
+	}
+	f.queuedFallbacks[h] = append(fb, peerID)
+	return true
+}
+
+func (f *Fetcher) removeQueuedFallbackLocked(h types.Hash, peerID p2p.NodeID) {
+	fb := f.queuedFallbacks[h]
+	for i, p := range fb {
+		if p == peerID {
+			fb = slices.Delete(fb, i, i+1)
+			if len(fb) == 0 {
+				delete(f.queuedFallbacks, h)
+			} else {
+				f.queuedFallbacks[h] = fb
+			}
+			return
+		}
+	}
+}
+
+func (f *Fetcher) undoNotifyLocked(peerID p2p.NodeID, created, joined []sendItem, fallbacksAdded []types.Hash, now time.Time) {
+	for _, h := range fallbacksAdded {
+		f.removeQueuedFallbackLocked(h, peerID)
+	}
 	for _, it := range joined {
 		ent := f.announces[it.hash]
 		if ent == nil || ent.id != it.id {
@@ -767,6 +987,9 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, clai
 		f.mu.Unlock()
 		return nil, blocks
 	}
+	for ch := range claimed {
+		delete(f.deferredFallbacks, ch)
+	}
 	var (
 		got      map[types.Hash]struct{}
 		answered []*fetchRequest
@@ -805,6 +1028,7 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, clai
 			}
 		}
 		if taken {
+			delete(f.deferredFallbacks, h)
 			f.forgetLocked(h, ent)
 			continue
 		}
@@ -828,6 +1052,9 @@ func (f *Fetcher) Filter(origin p2p.NodeID, blocks []*nom.DetailedMomentum, clai
 			scheduled = true
 		}
 	}
+	if f.promoteDeferredFallbacksLocked(now) {
+		scheduled = true
+	}
 	f.mu.Unlock()
 
 	if scheduled {
@@ -848,6 +1075,12 @@ func (f *Fetcher) UnregisterPeer(peerID p2p.NodeID) {
 	now := f.clock.Now()
 
 	f.mu.Lock()
+	for h := range f.queuedFallbacks {
+		f.removeQueuedFallbackLocked(h, peerID)
+	}
+	for h := range f.deferredFallbacks {
+		f.removeDeferredFallbackLocked(h, peerID)
+	}
 	if f.announcesByPr[peerID] > 0 {
 		var asked []types.Hash
 		for h, ent := range f.announces {
@@ -869,6 +1102,7 @@ func (f *Fetcher) UnregisterPeer(peerID p2p.NodeID) {
 		ps.items = nil
 		f.relistLocked(peerID, ps)
 	}
+	f.promoteDeferredFallbacksLocked(now)
 	f.mu.Unlock()
 
 	f.kickSends()
@@ -907,9 +1141,88 @@ func (f *Fetcher) popNext() (fetchedBlock, bool) {
 }
 
 func (f *Fetcher) finishImport(h types.Hash) {
+	f.finishImportWithFallback(h, false, p2p.NodeID{})
+}
+
+func (f *Fetcher) finishImportWithFallback(h types.Hash, retryFallbacks bool, rejectedPeer p2p.NodeID) {
+	if !retryFallbacks {
+		f.mu.Lock()
+		delete(f.queuedByHash, h)
+		delete(f.queuedOrigins, h)
+		delete(f.queuedFallbacks, h)
+		f.mu.Unlock()
+		return
+	}
+
+	alreadyCanonical := f.cfg.HasMomentum != nil && f.cfg.HasMomentum(h)
+	preAnchor := f.isPreSunsetAnchor()
+
 	f.mu.Lock()
+	fallbacks := f.queuedFallbacks[h]
+	orig := f.queuedOrigins[h]
 	delete(f.queuedByHash, h)
+	delete(f.queuedOrigins, h)
+	delete(f.queuedFallbacks, h)
+
+	scheduled := false
+	if !alreadyCanonical && !preAnchor && !f.stopped && len(fallbacks) > 0 && f.announces[h] == nil {
+		now := f.clock.Now()
+		var admitted []p2p.NodeID
+		var capped []p2p.NodeID
+		for _, p := range fallbacks {
+			if p.IsZero() || p == orig || p == rejectedPeer || slices.Contains(admitted, p) || slices.Contains(capped, p) {
+				continue
+			}
+			if f.announcesByPr[p] >= FetcherMaxAnnouncesPerPeer {
+				if f.releaseExpiredLocked(p, now) {
+					scheduled = true
+				}
+				if f.announcesByPr[p] >= FetcherMaxAnnouncesPerPeer {
+					if len(admitted)+len(capped) < FetcherMaxAnnouncersPerHash {
+						capped = append(capped, p)
+					}
+					continue
+				}
+			}
+			admitted = append(admitted, p)
+			f.announcesByPr[p]++
+			if len(admitted) >= FetcherMaxAnnouncersPerHash {
+				break
+			}
+		}
+		if len(admitted) > 0 {
+			f.nextEntryID++
+			ent := &announceEntry{id: f.nextEntryID, peers: admitted, next: 1}
+			f.announces[h] = ent
+			f.scheduleLocked(h, ent, now)
+			if f.oldestSince.IsZero() || now.Before(f.oldestSince) {
+				f.oldestSince = now
+			}
+			scheduled = true
+		}
+		if len(capped) > 0 && len(admitted) < FetcherMaxAnnouncersPerHash {
+			if len(f.deferredFallbacks) >= FetcherQueueCap {
+				for dh, dfe := range f.deferredFallbacks {
+					if dfe == nil || len(dfe.peers) == 0 || now.Sub(dfe.since) >= FetcherAnnounceFetchTimeout {
+						delete(f.deferredFallbacks, dh)
+					}
+				}
+			}
+			if len(f.deferredFallbacks) < FetcherQueueCap {
+				f.nextEntryID++
+				f.deferredFallbacks[h] = &deferredFallbackEntry{
+					id:    f.nextEntryID,
+					since: now,
+					peers: capped,
+				}
+			}
+		}
+	}
 	f.mu.Unlock()
+
+	if scheduled {
+		f.kickSends()
+	}
 }
 
 // pruneExpiredAnnounces gives up on requests whose transport did not accept
@@ -936,8 +1249,12 @@ func (f *Fetcher) pruneExpiredAnnounces() {
 		}
 	}
 	f.oldestSince = oldest
+	promotedEarly := f.promoteDeferredFallbacksLocked(now)
 	f.mu.Unlock()
 	if len(retry) == 0 {
+		if promotedEarly {
+			f.kickSends()
+		}
 		return
 	}
 	slices.SortFunc(retry, func(a, b sendItem) int { return cmp.Compare(a.id, b.id) })
@@ -964,6 +1281,7 @@ func (f *Fetcher) pruneExpiredAnnounces() {
 		}
 		f.advanceLocked(it.hash, ent, now)
 	}
+	f.promoteDeferredFallbacksLocked(now)
 	f.mu.Unlock()
 
 	f.kickSends()
@@ -1119,6 +1437,9 @@ func (f *Fetcher) finishSendLocked(peer p2p.NodeID, batch []sendItem, hashes []t
 		ent.req = req
 		ent.reqIdx = i
 	}
+	if err != nil {
+		f.promoteDeferredFallbacksLocked(now)
+	}
 	if ps := f.sends[peer]; ps != nil {
 		ps.claimed = false
 		f.relistLocked(peer, ps)
@@ -1168,8 +1489,12 @@ func (f *Fetcher) drainSends(ctx context.Context) {
 
 		f.mu.Lock()
 		f.finishSendLocked(peer, batch, hashes, err, now)
+		more = len(f.sendOrder) > 0
 		f.mu.Unlock()
 		f.sendWG.Done()
+		if more {
+			f.wakeSenders()
+		}
 	}
 }
 
@@ -1186,7 +1511,11 @@ func (f *Fetcher) sender(ctx context.Context) {
 }
 
 func (f *Fetcher) importOne(ctx context.Context, item fetchedBlock) {
-	defer f.finishImport(item.dm.Momentum.Hash)
+	retryFallbacks := false
+	var rejectedPeer p2p.NodeID
+	defer func() {
+		f.finishImportWithFallback(item.dm.Momentum.Hash, retryFallbacks, rejectedPeer)
+	}()
 	if f.cfg.ImportBlock != nil {
 		err := f.cfg.ImportBlock(ctx, item.origin, item.dm)
 		if err != nil {
@@ -1196,8 +1525,15 @@ func (f *Fetcher) importOne(ctx context.Context, item fetchedBlock) {
 				}
 				return
 			}
-			if rej, ok := IsSideChainRejected(err); ok && f.cfg.DropPeer != nil {
-				f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
+			if rej, ok := IsSideChainRejected(err); ok {
+				rejectedPeer = rej.OriginPeer
+				if f.cfg.DropPeer != nil {
+					f.cfg.DropPeer(rej.OriginPeer, p2p.DiscUselessPeer)
+				}
+				if !errors.Is(rej.Cause, ErrBatchRejectedCandidate) &&
+					!shouldBlacklistMomentumHash(item.dm.Momentum, rej.Cause) {
+					retryFallbacks = true
+				}
 			}
 			return
 		}
