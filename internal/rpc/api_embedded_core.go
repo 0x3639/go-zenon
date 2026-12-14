@@ -1073,7 +1073,19 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
-		isDP := ms.IsSporkActive(types.DynamicPlasmaSpork)
+		frontier, err := ms.FrontierHeaderChecked()
+		if err != nil {
+			return nil, err
+		}
+		var ackHeight uint64
+		if frontier != nil {
+			ackHeight = frontier.Height
+		}
+		sporkMask, err := ms.SporkMaskAtHeight(ackHeight, b.params())
+		if err != nil {
+			return nil, err
+		}
+		isDP := (sporkMask & uint64(pow.SporkBitDynamicPlasma)) != 0
 		fusedQsr, err := plasma.GetFusedAmount(vctx, addr)
 		if err != nil {
 			return nil, err
@@ -1113,9 +1125,13 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
+		frontier, err := ms.FrontierHeaderChecked()
+		if err != nil {
+			return nil, err
+		}
 		var frontierH uint64
-		if f := vctx.FrontierMomentum(); f != nil {
-			frontierH = f.Height
+		if frontier != nil {
+			frontierH = frontier.Height
 		}
 
 		prefix := plasma.FusionInfoOwnerPrefix(addr)
@@ -1216,6 +1232,10 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
+		frontier, err := ms.FrontierHeaderChecked()
+		if err != nil {
+			return nil, err
+		}
 
 		probe := &nom.AccountBlock{
 			Version:      req.Version,
@@ -1227,36 +1247,82 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 			Signature:    []byte(req.Signature),
 			ProofWitness: []byte(req.ProofWitness),
 		}
-		if probe.Version >= 2 && len(probe.Signature) == 0 {
+		isV2SignedUserProbe := probe.Version >= 2 &&
+			!types.IsEmbeddedAddress(addr) &&
+			probe.BlockType != nom.BlockTypeGenesisReceive &&
+			probe.BlockType != nom.BlockTypeContractSend
+		if isV2SignedUserProbe && (len(probe.PublicKey) == 0 || len(probe.Signature) == 0) {
 			var (
-				algID   uint8
-				haveAlg bool
+				algID            uint8
+				haveAlg          bool
+				keyCachedOnChain bool
+				onChainAlgID     uint8
 			)
-			if len(probe.PublicKey) > 0 {
-				algID = probe.PublicKey[0]
-				haveAlg = true
-			} else if addr != types.ZeroAddress {
-				var nextIncH uint64 = 2
-				if f := vctx.FrontierMomentum(); f != nil && f.Height >= 1 {
-					nextIncH = f.Height + 1
+			if addr != types.ZeroAddress && len(probe.PublicKey) == 0 {
+				var nextIncH uint64 = 1
+				if frontier != nil && frontier.Height >= 1 {
+					nextIncH = frontier.Height + 1
 				}
-				if effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH); rErr == nil && hasAuth && effRec.HasActiveKey() {
-					algID = effRec.ActiveAlgId
-					haveAlg = true
-				} else if cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
-					algID = cachedPK[0]
-					haveAlg = true
-				} else if b != nil && b.AccountPool != nil {
-					if frontAS, relAS := b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
-						if cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey(); cErr == nil && hasCached && len(cachedPK) > 0 {
-							algID = cachedPK[0]
-							haveAlg = true
+				effRec, hasAuth, rErr := ms.EffectiveAuthRecordAt(addr, nextIncH)
+				if rErr != nil {
+					return nil, rErr
+				}
+				if hasAuth && effRec.HasActiveKey() {
+					keyCachedOnChain = true
+					onChainAlgID = effRec.ActiveAlgId
+				} else {
+					cachedPK, hasCached, cErr := ms.GetAccountStore(addr).GetCachedPublicKey()
+					if cErr != nil {
+						return nil, cErr
+					}
+					if hasCached && len(cachedPK) > 0 {
+						keyCachedOnChain = true
+						onChainAlgID = cachedPK[0]
+					} else if b != nil && b.AccountPool != nil {
+						if frontAS, relAS := b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
+							cachedPK, hasCached, cErr := frontAS.GetCachedPublicKey()
+							relAS()
+							if cErr != nil {
+								return nil, cErr
+							}
+							if hasCached && len(cachedPK) > 0 {
+								keyCachedOnChain = true
+								onChainAlgID = cachedPK[0]
+							}
 						}
-						relAS()
 					}
 				}
 			}
-			if haveAlg {
+
+			if len(probe.PublicKey) > 0 {
+				algID = probe.PublicKey[0]
+				haveAlg = true
+			} else if len(probe.Signature) > 0 {
+				algID = probe.Signature[0]
+				haveAlg = true
+			} else if keyCachedOnChain {
+				algID = onChainAlgID
+				haveAlg = true
+			} else if addr != types.ZeroAddress && addr[0] == types.UserAddrByte {
+				algID = crypto.AlgEd25519
+				haveAlg = true
+			}
+
+			// First-reveal user blocks (no active AuthRecord and no cached [0x09] public key)
+			// must carry a full wire PublicKey on chain regardless of whether Signature was
+			// already supplied in the quote request.
+			if len(probe.PublicKey) == 0 && !keyCachedOnChain && addr != types.ZeroAddress && haveAlg {
+				if (addr[0] == types.UserAddrByte && algID != crypto.AlgEd25519) ||
+					(types.IsPQUserAddress(addr) && algID == crypto.AlgEd25519) {
+					return nil, toRPCError(nom.ErrInvalidAccountBlockWitnessCaps)
+				}
+				if wantPKLen, ok := crypto.ExpectedWirePubKeySize(algID); ok {
+					dummyPK := make([]byte, wantPKLen)
+					dummyPK[0] = algID
+					probe.PublicKey = dummyPK
+				}
+			}
+			if len(probe.Signature) == 0 && haveAlg {
 				if wantSigLen, ok := crypto.ExpectedWireSigSize(algID); ok {
 					dummySig := make([]byte, wantSigLen)
 					dummySig[0] = algID
@@ -1264,11 +1330,21 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 				}
 			}
 		}
-		basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, ms.SporkMask())
+		// Evaluate acknowledged-height sporkMask at ms's frontier height (matching
+		// Supervisor's MomentumAcknowledged.Height VM/plasma evaluation).
+		var ackHeight uint64
+		if frontier != nil {
+			ackHeight = frontier.Height
+		}
+		sporkMask, err := ms.SporkMaskAtHeight(ackHeight, b.params())
+		if err != nil {
+			return nil, err
+		}
+		basePlasma, err := pow.GetBasePlasmaForAccountBlock(probe, sporkMask)
 		if err != nil {
 			return nil, toRPCError(err)
 		}
-		isDP := ms.IsSporkActive(types.DynamicPlasmaSpork)
+		isDP := (sporkMask & uint64(pow.SporkBitDynamicPlasma)) != 0
 		fusedQsr, err := plasma.GetFusedAmount(vctx, addr)
 		if err != nil {
 			return nil, err
@@ -1280,8 +1356,8 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		availPlasma := pow.AvailableFusionPlasma(fusedQsr, usedSinceFrontier, isDP)
 
 		pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
-		if f := vctx.FrontierMomentum(); f != nil {
-			pF, pW = pow.ActivePrices(f.Version, f.NextFusionPrice, f.NextWorkPrice)
+		if frontier != nil {
+			pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 		}
 		if pF < pow.MinResourcePrice {
 			pF = pow.MinResourcePrice
@@ -1299,6 +1375,25 @@ func registerEmbeddedPlasmaAPI(d *Dispatcher, b *Backend) {
 		}
 		var reqDiff uint64
 		if availPlasma < reqFused {
+			// When mining is required on an AccountBlock v2 user transaction, the
+			// block must carry a 16-byte EquiXSolution sidecar (+272 witness plasma
+			// once total witness bytes exceed the 96-byte free baseline). Re-evaluate
+			// basePlasma and reqFused with Difficulty=1 and EquiXSolution populated
+			// so callers mining to RequiredDifficulty are never under-quoted.
+			if isV2SignedUserProbe {
+				probe.Difficulty = 1
+				if len(probe.EquiXSolution) == 0 {
+					probe.EquiXSolution = make([]byte, crypto.EquiXSolutionSize)
+				}
+				basePlasma, err = pow.GetBasePlasmaForAccountBlock(probe, sporkMask)
+				if err != nil {
+					return nil, toRPCError(err)
+				}
+				reqFused = basePlasma
+				if isDP {
+					reqFused = ceilMulDivSat(basePlasma, pF, pow.MinResourcePrice)
+				}
+			}
 			if isDP {
 				baseCovered := floorMulDivSat(availPlasma, pow.MinResourcePrice, pF)
 				var remBase uint64

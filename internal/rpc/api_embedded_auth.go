@@ -6,6 +6,7 @@ import (
 	"errors"
 
 	"github.com/0x3639/go-zenon-v1/internal/chain"
+	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/types"
 	"github.com/0x3639/go-zenon-v1/internal/vm/contracts/auth_registry"
 	"github.com/0x3639/go-zenon-v1/internal/vm/vmerr"
@@ -39,25 +40,34 @@ type rpcExposureStatus struct {
 }
 
 type rpcAuthSecurityInfo struct {
-	ContractAddress               string `json:"contractAddress"`
-	StateRootSporkActive          bool   `json:"stateRootSporkActive"`
-	PQAccountsSporkActive         bool   `json:"pqAccountsSporkActive"`
-	LegacyCryptoSunsetSporkActive bool   `json:"legacyCryptoSunsetSporkActive"`
-	FrontierHeight                uint64 `json:"frontierHeight"`
-	GenesisHash                   string `json:"genesisHash"`
-	ChainIdentifier               uint64 `json:"chainIdentifier"`
+	ContractAddress                                  string `json:"contractAddress"`
+	StateRootSporkActive                             bool   `json:"stateRootSporkActive"`
+	PQAccountsSporkActive                            bool   `json:"pqAccountsSporkActive"`
+	LegacyCryptoSunsetSporkActive                    bool   `json:"legacyCryptoSunsetSporkActive"`
+	NextInclusionStateRootSporkActive                bool   `json:"nextInclusionStateRootSporkActive"`
+	NextInclusionPQAccountsSporkActive               bool   `json:"nextInclusionPQAccountsSporkActive"`
+	NextInclusionLegacyCryptoSunsetSporkActive       bool   `json:"nextInclusionLegacyCryptoSunsetSporkActive"`
+	NextContractReceiveLegacyCryptoSunsetSporkActive bool   `json:"nextContractReceiveLegacyCryptoSunsetSporkActive"`
+	FrontierHeight                                   uint64 `json:"frontierHeight"`
+	GenesisHash                                      string `json:"genesisHash"`
+	ChainIdentifier                                  uint64 `json:"chainIdentifier"`
 }
 
 func resolveChainContextMeta(b *Backend, ms *chain.MomentumStore) (frontierHeight uint64, genesisHash types.Hash, chainID uint64, err error) {
 	chainID = b.params().ChainIdentifier()
-	if frontier, fErr := ms.FrontierHeader(); fErr == nil && frontier != nil {
+	frontier, fErr := ms.FrontierHeaderChecked()
+	if fErr != nil {
+		return 0, types.ZeroHash, 0, fErr
+	}
+	if frontier != nil {
 		frontierHeight = frontier.Height
 		if frontier.ChainIdentifier != 0 {
 			chainID = frontier.ChainIdentifier
 		}
 	}
-	if m1, m1Err := ms.HeaderByHeight(1); m1Err == nil && m1 != nil {
-		genesisHash = m1.Hash
+	genesisHash, err = auth_registry.ResolveGenesisHashChecked(ms, b.params())
+	if err != nil {
+		return 0, types.ZeroHash, 0, err
 	}
 	return frontierHeight, genesisHash, chainID, nil
 }
@@ -102,34 +112,34 @@ func registerEmbeddedAuthAPI(d *Dispatcher, b *Backend) {
 		}
 		if !out.PublicKeyCached && b != nil && b.AccountPool != nil {
 			if frontAS, relAS := b.AccountPool.GetFrontierAccountStore(addr); frontAS != nil {
-				_, ok, cErr := frontAS.GetCachedPublicKey()
+				cachedPK, ok, cErr := frontAS.GetCachedPublicKey()
 				relAS()
-				if cErr == nil && ok {
+				if cErr != nil {
+					return nil, cErr
+				}
+				if ok && len(cachedPK) > 0 {
+					out.CachedPublicKey = NullableB64Bytes(cachedPK)
 					out.PublicKeyCached = true
 				}
 			}
 		}
 
-		recKey := chain.AuthRecordStorageKey(addr)
-		rawRec, exists, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage(recKey[:])
+		// Evaluate active state as seen by the next inclusion height (frontierH + 1),
+		// matching embedded.plasma.getRequiredPoWForAccountBlock so CLI PoP commands
+		// submitted right after a rotation's ContractReceive bind the promoted active key.
+		nextIncH := frontierH + 1
+		if frontierH == 0 {
+			nextIncH = 1
+		}
+		eff, exists, err := ms.EffectiveAuthRecordAt(addr, nextIncH)
 		if err != nil {
 			return nil, err
 		}
-		if exists && len(rawRec) > 0 {
-			rec, err := chain.DecodeAuthRecord(rawRec)
-			if err != nil {
-				return nil, err
-			}
-			// Evaluate active state as seen by the next inclusion height (frontierH + 1),
-			// matching embedded.plasma.getRequiredPoWForAccountBlock so CLI PoP commands
-			// submitted right after a rotation's ContractReceive bind the promoted active key.
-			nextIncH := frontierH + 1
-			if frontierH == 0 {
-				nextIncH = 1
-			}
-			eff := rec.EffectiveAt(nextIncH)
+		if exists {
 			out.HasRecord = true
-			out.PublicKeyCached = true
+			if eff.HasActiveKey() {
+				out.PublicKeyCached = true
+			}
 			out.ActiveAlgId = eff.ActiveAlgId
 			out.ActivePublicKey = NullableB64Bytes(eff.ActivePublicKey)
 			out.ActivePubKeyHash = eff.ActivePubKeyHash.String()
@@ -217,15 +227,35 @@ func registerEmbeddedAuthAPI(d *Dispatcher, b *Backend) {
 		if err != nil {
 			return nil, err
 		}
+		frontierMask, err := ms.SporkMaskAtHeight(frontierH, b.params())
+		if err != nil {
+			return nil, err
+		}
+		nextIncH := frontierH + 1
+		if frontierH == 0 {
+			nextIncH = 1
+		}
+		nextIncMask, err := ms.SporkMaskAtHeight(nextIncH, b.params())
+		if err != nil {
+			return nil, err
+		}
+		nextRecvMask, err := ms.SporkMaskAtHeight(nextIncH+1, b.params())
+		if err != nil {
+			return nil, err
+		}
 
 		return &rpcAuthSecurityInfo{
-			ContractAddress:               types.AuthRegistryContract.String(),
-			StateRootSporkActive:          ms.IsSporkActive(types.StateRootSpork),
-			PQAccountsSporkActive:         ms.IsSporkActive(types.PQAccountsSpork),
-			LegacyCryptoSunsetSporkActive: ms.IsSporkActive(types.LegacyCryptoSunsetSpork),
-			FrontierHeight:                frontierH,
-			GenesisHash:                   genHash.String(),
-			ChainIdentifier:               chainID,
+			ContractAddress:                                  types.AuthRegistryContract.String(),
+			StateRootSporkActive:                             (frontierMask & uint64(pow.SporkBitStateRoot)) != 0,
+			PQAccountsSporkActive:                            (frontierMask & uint64(pow.SporkBitPQAccounts)) != 0,
+			LegacyCryptoSunsetSporkActive:                    (frontierMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0,
+			NextInclusionStateRootSporkActive:                (nextIncMask & uint64(pow.SporkBitStateRoot)) != 0,
+			NextInclusionPQAccountsSporkActive:               (nextIncMask & uint64(pow.SporkBitPQAccounts)) != 0,
+			NextInclusionLegacyCryptoSunsetSporkActive:       (nextIncMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0,
+			NextContractReceiveLegacyCryptoSunsetSporkActive: (nextRecvMask & uint64(pow.SporkBitLegacyCryptoSunset)) != 0,
+			FrontierHeight:                                   frontierH,
+			GenesisHash:                                      genHash.String(),
+			ChainIdentifier:                                  chainID,
 		}, nil
 	})
 }

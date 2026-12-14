@@ -66,7 +66,11 @@ func NewAcknowledgementRequirement(store *MomentumStore) (*AcknowledgementRequir
 
 	var active bool
 	if frontierHH.Height > 1 {
-		active, err = store.IsSporkActiveErr(types.DynamicPlasmaSpork)
+		dpID := types.DynamicPlasmaSpork
+		if store.sporkIdx != nil {
+			dpID = store.sporkIdx.DynamicPlasmaSporkID()
+		}
+		active, err = store.IsSporkActiveErr(dpID)
 		if err != nil {
 			return nil, err
 		}

@@ -13,6 +13,8 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
+	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
@@ -127,6 +129,19 @@ func openKeyStoreFile(path, password string) (*wallet.KeyStore, error) {
 	return kf.Decrypt(password)
 }
 
+func zeroizeBlockSigner(s wallet.BlockSigner) {
+	switch k := s.(type) {
+	case *wallet.PQKeyPair:
+		if k != nil {
+			k.Zeroize()
+		}
+	case *wallet.KeyPair:
+		if k != nil {
+			k.Zeroize()
+		}
+	}
+}
+
 func resolveSignerFromKeyStore(ks *wallet.KeyStore, algFlag string, index uint32, overrideAddr string) (wallet.BlockSigner, error) {
 	var alg uint8
 	if strings.TrimSpace(algFlag) != "" {
@@ -147,19 +162,26 @@ func resolveSignerFromKeyStore(ks *wallet.KeyStore, algFlag string, index uint32
 	}
 	addr, err := types.ParseAddress(strings.TrimSpace(overrideAddr))
 	if err != nil {
+		zeroizeBlockSigner(signer)
 		return nil, err
 	}
 	if signer.SignerAddress() == addr {
 		return signer, nil
 	}
 	if pqKP, ok := signer.(*wallet.PQKeyPair); ok {
-		return wallet.NewPQKeyPairForAddress(addr, pqKP.Key)
+		bound, bErr := wallet.NewPQKeyPairForAddress(addr, pqKP.Key)
+		if bErr != nil {
+			pqKP.Zeroize()
+			return nil, bErr
+		}
+		return bound, nil
 	}
 	if kp, ok := signer.(*wallet.KeyPair); ok {
 		kpCopy := *kp
 		kpCopy.Address = addr
 		return &kpCopy, nil
 	}
+	zeroizeBlockSigner(signer)
 	return nil, errors.New("unable to bind signer to override address")
 }
 
@@ -188,12 +210,128 @@ type exposureResp struct {
 }
 
 type securityInfoResp struct {
-	StateRootSporkActive          bool   `json:"stateRootSporkActive"`
-	PQAccountsSporkActive         bool   `json:"pqAccountsSporkActive"`
-	LegacyCryptoSunsetSporkActive bool   `json:"legacyCryptoSunsetSporkActive"`
-	FrontierHeight                uint64 `json:"frontierHeight"`
-	GenesisHash                   string `json:"genesisHash"`
-	ChainIdentifier               uint64 `json:"chainIdentifier"`
+	StateRootSporkActive                             bool   `json:"stateRootSporkActive"`
+	PQAccountsSporkActive                            bool   `json:"pqAccountsSporkActive"`
+	LegacyCryptoSunsetSporkActive                    bool   `json:"legacyCryptoSunsetSporkActive"`
+	NextInclusionStateRootSporkActive                *bool  `json:"nextInclusionStateRootSporkActive,omitempty"`
+	NextInclusionPQAccountsSporkActive               *bool  `json:"nextInclusionPQAccountsSporkActive,omitempty"`
+	NextInclusionLegacyCryptoSunsetSporkActive       *bool  `json:"nextInclusionLegacyCryptoSunsetSporkActive,omitempty"`
+	NextContractReceiveLegacyCryptoSunsetSporkActive *bool  `json:"nextContractReceiveLegacyCryptoSunsetSporkActive,omitempty"`
+	FrontierHeight                                   uint64 `json:"frontierHeight"`
+	GenesisHash                                      string `json:"genesisHash"`
+	ChainIdentifier                                  uint64 `json:"chainIdentifier"`
+}
+
+func (s securityInfoResp) nextInclusionPQAccountsActive() bool {
+	if s.NextInclusionPQAccountsSporkActive != nil {
+		return *s.NextInclusionPQAccountsSporkActive
+	}
+	return s.PQAccountsSporkActive
+}
+
+func (s securityInfoResp) nextInclusionSunsetActive() bool {
+	if s.NextInclusionLegacyCryptoSunsetSporkActive != nil {
+		return *s.NextInclusionLegacyCryptoSunsetSporkActive
+	}
+	return s.LegacyCryptoSunsetSporkActive
+}
+
+func (s securityInfoResp) nextContractReceiveSunsetActive() bool {
+	if s.NextContractReceiveLegacyCryptoSunsetSporkActive != nil {
+		return *s.NextContractReceiveLegacyCryptoSunsetSporkActive
+	}
+	return s.nextInclusionSunsetActive()
+}
+
+func ceilMulDivSatBig(a, num, den uint64) uint64 {
+	if a == 0 || num == 0 {
+		return 0
+	}
+	if den == 0 {
+		return math.MaxUint64
+	}
+	prod := new(big.Int).Mul(new(big.Int).SetUint64(a), new(big.Int).SetUint64(num))
+	denBig := new(big.Int).SetUint64(den)
+	prod.Add(prod, new(big.Int).Sub(denBig, big.NewInt(1)))
+	prod.Div(prod, denBig)
+	if !prod.IsUint64() {
+		return math.MaxUint64
+	}
+	return prod.Uint64()
+}
+
+func floorMulDivSatBig(a, num, den uint64) uint64 {
+	if a == 0 || num == 0 {
+		return 0
+	}
+	if den == 0 {
+		return math.MaxUint64
+	}
+	prod := new(big.Int).Mul(new(big.Int).SetUint64(a), new(big.Int).SetUint64(num))
+	prod.Div(prod, new(big.Int).SetUint64(den))
+	if !prod.IsUint64() {
+		return math.MaxUint64
+	}
+	return prod.Uint64()
+}
+
+func satAddUint64(a, b uint64) uint64 {
+	if a > math.MaxUint64-b {
+		return math.MaxUint64
+	}
+	return a + b
+}
+
+func resolveAcknowledgedSporkMask(ctx context.Context, client *rpcClient, ackHeight uint64, sec securityInfoResp) (uint64, bool) {
+	var sporkList struct {
+		List []struct {
+			ID                string `json:"id"`
+			Name              string `json:"name"`
+			Activated         bool   `json:"activated"`
+			EnforcementHeight uint64 `json:"enforcementHeight"`
+		} `json:"list"`
+	}
+	mask := uint64(0)
+	if ackHeight > 1 && client.call(ctx, "embedded.spork.getAll", []any{0, 64}, &sporkList) == nil && len(sporkList.List) > 0 {
+		for _, sp := range sporkList.List {
+			if !sp.Activated || sp.EnforcementHeight > ackHeight {
+				continue
+			}
+			id, err := types.ParseHash(sp.ID)
+			if err != nil {
+				continue
+			}
+			switch types.SporkId(id) {
+			case types.AcceleratorSpork:
+				mask |= uint64(pow.SporkBitAccelerator)
+			case types.BridgeAndLiquiditySpork:
+				mask |= uint64(pow.SporkBitBridgeAndLiquidity)
+			case types.HtlcSpork:
+				mask |= uint64(pow.SporkBitHtlc)
+			case types.DynamicPlasmaSpork:
+				mask |= uint64(pow.SporkBitDynamicPlasma)
+			case types.PtlcSpork:
+				mask |= uint64(pow.SporkBitPtlc)
+			default:
+				if sp.Name == "znn-dynamic-plasma-spork" {
+					mask |= uint64(pow.SporkBitDynamicPlasma)
+				}
+			}
+		}
+	} else if ackHeight > 1 {
+		mask = 0x1f
+	}
+	if sec.StateRootSporkActive {
+		mask |= uint64(pow.SporkBitStateRoot)
+	}
+	if sec.PQAccountsSporkActive {
+		mask |= uint64(pow.SporkBitPQAccounts)
+	}
+	if sec.LegacyCryptoSunsetSporkActive {
+		mask |= uint64(pow.SporkBitLegacyCryptoSunset)
+	}
+	norm := pow.NormalizeSporkMask(mask)
+	return norm, (norm & uint64(pow.SporkBitDynamicPlasma)) != 0
 }
 
 func fetchSenderNextState(ctx context.Context, client *rpcClient, addr types.Address) (height uint64, prevHash types.Hash, err error) {
@@ -215,8 +353,10 @@ func fetchSenderNextState(ctx context.Context, client *rpcClient, addr types.Add
 }
 
 type pinnedSenderState struct {
-	height   uint64
-	prevHash types.Hash
+	height                     uint64
+	prevHash                   types.Hash
+	requirePreSunsetDestHybrid bool
+	autoSunsetHybridStrip      bool
 }
 
 func buildSignAndPublishUserSend(
@@ -244,9 +384,6 @@ func buildSignAndPublishUserSendPinned(
 	pinned *pinnedSenderState,
 ) (types.Hash, error) {
 	var sec securityInfoResp
-	if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
-		return types.ZeroHash, err
-	}
 	var frontMom struct {
 		Version         uint64 `json:"version"`
 		Height          uint64 `json:"height"`
@@ -255,8 +392,21 @@ func buildSignAndPublishUserSendPinned(
 		NextFusionPrice uint64 `json:"nextFusionPrice"`
 		NextWorkPrice   uint64 `json:"nextWorkPrice"`
 	}
-	if err := client.call(ctx, "ledger.getFrontierMomentum", []any{}, &frontMom); err != nil {
-		return types.ZeroHash, err
+	synced := false
+	for attempt := 0; attempt < 5; attempt++ {
+		if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
+			return types.ZeroHash, err
+		}
+		if err := client.call(ctx, "ledger.getFrontierMomentum", []any{}, &frontMom); err != nil {
+			return types.ZeroHash, err
+		}
+		if sec.FrontierHeight == frontMom.Height {
+			synced = true
+			break
+		}
+	}
+	if !synced {
+		return types.ZeroHash, fmt.Errorf("node frontier height unstable across securityInfo (%d) and frontierMomentum (%d); please retry", sec.FrontierHeight, frontMom.Height)
 	}
 	momHash, err := types.ParseHash(frontMom.Hash)
 	if err != nil {
@@ -270,9 +420,24 @@ func buildSignAndPublishUserSendPinned(
 	if pinned != nil && (nextH != pinned.height || prevHash != pinned.prevHash) {
 		return types.ZeroHash, fmt.Errorf("sender account frontier advanced during proof generation (expected height %d, got %d); please retry", pinned.height, nextH)
 	}
+	if pinned != nil && pinned.autoSunsetHybridStrip {
+		postSunsetHybridStrip = sec.nextInclusionSunsetActive()
+	}
+	if pinned != nil && pinned.requirePreSunsetDestHybrid && sec.nextContractReceiveSunsetActive() {
+		return types.ZeroHash, errors.New("0x81 hybrid destination algorithm is disabled after LegacyCryptoSunsetSpork")
+	}
+
+	if sec.nextInclusionSunsetActive() {
+		if signer.AlgID() == crypto.AlgEd25519 {
+			return types.ZeroHash, errors.New("classical Ed25519 signing is disabled at next inclusion height (LegacyCryptoSunsetSpork active)")
+		}
+		if signer.AlgID() == crypto.AlgHybridEdMLDSA44 && !postSunsetHybridStrip {
+			return types.ZeroHash, errors.New("0x81 hybrid signing is disabled at next inclusion height (use 'auth upgrade-hybrid' to strip to pure ML-DSA-44)")
+		}
+	}
 
 	ver := uint64(1)
-	if forceV2 || sec.PQAccountsSporkActive || signer.AlgID() != crypto.AlgEd25519 || len(proofWitness) > 0 {
+	if forceV2 || sec.nextInclusionPQAccountsActive() || signer.AlgID() != crypto.AlgEd25519 || len(proofWitness) > 0 {
 		ver = 2
 	}
 
@@ -335,20 +500,7 @@ func buildSignAndPublishUserSendPinned(
 		return types.ZeroHash, err
 	}
 
-	sporkMask := uint64(0x1f)
-	if sec.StateRootSporkActive {
-		sporkMask |= uint64(pow.SporkBitStateRoot)
-	}
-	if sec.PQAccountsSporkActive {
-		sporkMask |= uint64(pow.SporkBitPQAccounts)
-	}
-	if sec.LegacyCryptoSunsetSporkActive {
-		sporkMask |= uint64(pow.SporkBitLegacyCryptoSunset)
-	}
-	basePlasma, err := pow.GetBasePlasmaForAccountBlock(blk, sporkMask)
-	if err != nil {
-		basePlasma = powResp.BasePlasma
-	}
+	ackSporkMask, isDP := resolveAcknowledgedSporkMask(ctx, client, frontMom.Height, sec)
 	pF, pW := pow.ActivePrices(frontMom.Version, frontMom.NextFusionPrice, frontMom.NextWorkPrice)
 	if pF < pow.MinResourcePrice {
 		pF = pow.MinResourcePrice
@@ -356,35 +508,45 @@ func buildSignAndPublishUserSendPinned(
 	if pW < pow.MinResourcePrice {
 		pW = pow.MinResourcePrice
 	}
-	reqFused := (basePlasma*pF + pow.MinResourcePrice - 1) / pow.MinResourcePrice
-	if powResp.RequiredFusedPlasma > reqFused {
-		reqFused = powResp.RequiredFusedPlasma
-	}
 
-	if powResp.AvailablePlasma >= reqFused {
-		blk.BasePlasma = basePlasma
-		blk.FusedPlasma = reqFused
-		blk.TotalPlasma = reqFused
+	// Trust the node's canonical quote from embedded.plasma.getRequiredPoWForAccountBlock.
+	// Only fall back to local math/big pricing if talking to an older node that omitted
+	// the 16-byte EquiXSolution witness surcharge when mining is required.
+	if powResp.AvailablePlasma >= powResp.RequiredFusedPlasma && powResp.RequiredDifficulty == 0 {
+		blk.BasePlasma = powResp.BasePlasma
+		blk.FusedPlasma = powResp.RequiredFusedPlasma
+		blk.TotalPlasma = powResp.RequiredFusedPlasma
 	} else {
+		basePlasma := powResp.BasePlasma
+		diff := powResp.RequiredDifficulty
 		if ver >= 2 {
 			blk.Difficulty = 1
 			blk.EquiXSolution = make([]byte, pow.EquiXSolutionSize)
-			if bp2, err2 := pow.GetBasePlasmaForAccountBlock(blk, sporkMask); err2 == nil && bp2 > basePlasma {
+			if bp2, err2 := pow.GetBasePlasmaForAccountBlock(blk, ackSporkMask); err2 == nil && bp2 > basePlasma {
 				basePlasma = bp2
+				var fallbackDiff uint64
+				if isDP {
+					baseCovered := floorMulDivSatBig(powResp.AvailablePlasma, pow.MinResourcePrice, pF)
+					var remBase uint64
+					if basePlasma > baseCovered {
+						remBase = basePlasma - baseCovered
+					}
+					scaledNeed := ceilMulDivSatBig(remBase, pW, pow.MinResourcePrice)
+					fallbackDiff = ceilMulDivSatBig(scaledNeed, pow.PoWDifficultyPerPlasma, 1)
+				} else {
+					var gap uint64
+					if basePlasma > powResp.AvailablePlasma {
+						gap = basePlasma - powResp.AvailablePlasma
+					}
+					fallbackDiff = ceilMulDivSatBig(gap, pow.PoWDifficultyPerPlasma, 1)
+				}
+				if fallbackDiff > diff {
+					diff = fallbackDiff
+				}
 			}
 		}
 		blk.BasePlasma = basePlasma
 		blk.FusedPlasma = powResp.AvailablePlasma
-		baseCovered := (blk.FusedPlasma * pow.MinResourcePrice) / pF
-		var remBase uint64
-		if basePlasma > baseCovered {
-			remBase = basePlasma - baseCovered
-		}
-		scaledNeed := (remBase*pW + pow.MinResourcePrice - 1) / pow.MinResourcePrice
-		diff := scaledNeed * pow.PoWDifficultyPerPlasma
-		if powResp.RequiredDifficulty > diff {
-			diff = powResp.RequiredDifficulty
-		}
 		blk.Difficulty = diff
 		if ver >= 2 {
 			nonce, sol, mErr := pow.MineEquiXPoW(ctx, blk.ChainIdentifier, blk.Address, blk.PreviousHash, blk.Difficulty)
@@ -400,7 +562,35 @@ func buildSignAndPublishUserSendPinned(
 			}
 			blk.Nonce = nonce
 		}
-		blk.TotalPlasma = blk.FusedPlasma + pow.PoWPlasma(blk.Difficulty, true)
+		blk.TotalPlasma = satAddUint64(blk.FusedPlasma, pow.PoWPlasma(blk.Difficulty, isDP))
+	}
+
+	// Re-check live securityInfo immediately after plasma quoting / PoW mining and
+	// before signing & publishing so a frontier advancement during quoting or mining
+	// can never publish a doomed post-sunset 0x81 hybrid rotation/precommit or stale signature mode.
+	var latestSec securityInfoResp
+	if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &latestSec); err != nil {
+		return types.ZeroHash, err
+	}
+	if latestSec.FrontierHeight != 0 && latestSec.FrontierHeight < frontMom.Height {
+		return types.ZeroHash, fmt.Errorf("chain rolled back during transaction assembly (acknowledged height %d > live frontier %d); please retry", frontMom.Height, latestSec.FrontierHeight)
+	}
+	if pinned != nil && pinned.autoSunsetHybridStrip {
+		postSunsetHybridStrip = latestSec.nextInclusionSunsetActive()
+	}
+	if pinned != nil && pinned.requirePreSunsetDestHybrid && latestSec.nextContractReceiveSunsetActive() {
+		return types.ZeroHash, errors.New("0x81 hybrid destination algorithm is disabled after LegacyCryptoSunsetSpork")
+	}
+	if latestSec.nextInclusionSunsetActive() {
+		if signer.AlgID() == crypto.AlgEd25519 {
+			return types.ZeroHash, errors.New("classical Ed25519 signing is disabled at next inclusion height (LegacyCryptoSunsetSpork active)")
+		}
+		if signer.AlgID() == crypto.AlgHybridEdMLDSA44 && !postSunsetHybridStrip {
+			return types.ZeroHash, errors.New("0x81 hybrid signing is disabled at next inclusion height (use 'auth upgrade-hybrid' to strip to pure ML-DSA-44)")
+		}
+	}
+	if !forceV2 && signer.AlgID() == crypto.AlgEd25519 && len(proofWitness) == 0 && (ver >= 2) != latestSec.nextInclusionPQAccountsActive() {
+		return types.ZeroHash, errors.New("PQAccountsSpork state changed at next inclusion height during quote/mining; please retry")
 	}
 
 	blk.Hash = blk.ComputeHash()
@@ -582,6 +772,7 @@ func runWalletCmd(sub string, args []string, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(signer)
 		_, _ = fmt.Fprintln(stdout, signer.SignerAddress().String())
 		return 0
 
@@ -648,6 +839,7 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(curSigner)
 
 		destKS := ks
 		if *newKeyfile != "" && filepath.Clean(*newKeyfile) != filepath.Clean(*keyfile) {
@@ -667,6 +859,17 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintln(stderr, "error: --new-alg must be a PQ or hybrid algorithm")
 			return 1
 		}
+		client := newRPCClient(*url)
+		var sec securityInfoResp
+		if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		// auth rotate & auth precommit check destination 0x81 eligibility at earliest ContractReceive height (frontierH + 2).
+		if newAlg == crypto.AlgHybridEdMLDSA44 && sec.nextContractReceiveSunsetActive() {
+			_, _ = fmt.Fprintln(stderr, "error: 0x81 hybrid destination algorithm is disabled after LegacyCryptoSunsetSpork")
+			return 1
+		}
 		destSignerAny, err := destKS.DeriveSignerForAlg(newAlg, uint32(*newIdx))
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -675,7 +878,6 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 		destPQ := destSignerAny.(*wallet.PQKeyPair)
 		defer destPQ.Zeroize()
 
-		client := newRPCClient(*url)
 		var info authInfoResp
 		if err := client.call(ctx, "embedded.auth.getAuthInfo", []any{curSigner.SignerAddress().String()}, &info); err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -716,8 +918,9 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			return 1
 		}
 		txHash, err := buildSignAndPublishUserSendPinned(ctx, client, curSigner, types.AuthRegistryContract, calldata, nil, true, false, &pinnedSenderState{
-			height:   nextH,
-			prevHash: senderPrevHash,
+			height:                     nextH,
+			prevHash:                   senderPrevHash,
+			requirePreSunsetDestHybrid: newAlg == crypto.AlgHybridEdMLDSA44,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -753,6 +956,7 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(senderSigner)
 		destKS := ks
 		if *newKeyfile != "" && filepath.Clean(*newKeyfile) != filepath.Clean(*keyfile) {
 			pw := *newPassword
@@ -769,6 +973,16 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 		newAlg, err := parseAlgFlag(*newAlgStr)
 		if err != nil || newAlg == crypto.AlgEd25519 {
 			_, _ = fmt.Fprintln(stderr, "error: --new-alg must be a PQ or hybrid algorithm")
+			return 1
+		}
+		client := newRPCClient(*url)
+		var sec securityInfoResp
+		if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if newAlg == crypto.AlgHybridEdMLDSA44 && sec.nextContractReceiveSunsetActive() {
+			_, _ = fmt.Fprintln(stderr, "error: 0x81 hybrid destination algorithm is disabled after LegacyCryptoSunsetSpork")
 			return 1
 		}
 		destSignerAny, err := destKS.DeriveSignerForAlg(newAlg, uint32(*newIdx))
@@ -792,10 +1006,35 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			}
 		}
 
-		client := newRPCClient(*url)
+		if senderSigner.SignerAddress() == targetAddr {
+			_, _ = fmt.Fprintf(stderr, "error: auth precommit sender %s cannot equal unrevealed target %s; specify a funded relayer/sender account or a distinct --new-index / --new-keyfile\n", senderSigner.SignerAddress(), targetAddr)
+			return 1
+		}
+
+		targetNextH, _, err := fetchSenderNextState(ctx, client, targetAddr)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if targetNextH > 1 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s already has account blocks (height %d); use 'auth rotate' instead\n", targetAddr, targetNextH-1)
+			return 1
+		}
 		var info authInfoResp
 		if err := client.call(ctx, "embedded.auth.getAuthInfo", []any{targetAddr.String()}, &info); err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if info.PublicKeyCached || (info.HasRecord && info.ActiveAlgId != 0) {
+			_, _ = fmt.Fprintf(stderr, "error: target %s already has a revealed or active public key; use 'auth rotate' instead\n", targetAddr)
+			return 1
+		}
+		if info.HasRecord && info.PendingEffectiveHeight != 0 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s already has a pending rotation effective at height %d\n", targetAddr, info.PendingEffectiveHeight)
+			return 1
+		}
+		if info.HasRecord && info.RotationNonce == math.MaxUint64 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s rotation nonce exhausted\n", targetAddr)
 			return 1
 		}
 		genHash, err := types.ParseHash(info.GenesisHash)
@@ -828,8 +1067,9 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			return 1
 		}
 		txHash, err := buildSignAndPublishUserSendPinned(ctx, client, senderSigner, types.AuthRegistryContract, calldata, nil, true, false, &pinnedSenderState{
-			height:   nextH,
-			prevHash: senderPrevHash,
+			height:                     nextH,
+			prevHash:                   senderPrevHash,
+			requirePreSunsetDestHybrid: newAlg == crypto.AlgHybridEdMLDSA44,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -868,6 +1108,7 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(senderSigner)
 
 		legKS, err := openKeyStoreFile(*legacyKeyfile, *legacyPassword)
 		if err != nil {
@@ -906,6 +1147,26 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintln(stderr, "error: --new-alg must be a pure PQ algorithm")
 			return 1
 		}
+		client := newRPCClient(*url)
+		var sec securityInfoResp
+		if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
+			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if sec.nextInclusionSunsetActive() {
+			if senderSigner.AlgID() == crypto.AlgEd25519 {
+				_, _ = fmt.Fprintln(stderr, "error: classical Ed25519 rescue sender is disabled at next inclusion height (LegacyCryptoSunsetSpork active)")
+				return 1
+			}
+			if senderSigner.AlgID() == crypto.AlgHybridEdMLDSA44 {
+				_, _ = fmt.Fprintln(stderr, "error: 0x81 hybrid rescue sender is disabled at next inclusion height (use a pure PQ relayer or 'auth upgrade-hybrid' first)")
+				return 1
+			}
+		}
+		if newAlg == crypto.AlgHybridEdMLDSA44 && sec.nextContractReceiveSunsetActive() {
+			_, _ = fmt.Fprintln(stderr, "error: 0x81 hybrid destination algorithm is disabled after LegacyCryptoSunsetSpork")
+			return 1
+		}
 		destSignerAny, err := destKS.DeriveSignerForAlg(newAlg, uint32(*newIdx))
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -914,10 +1175,21 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 		destPQ := destSignerAny.(*wallet.PQKeyPair)
 		defer destPQ.Zeroize()
 
-		client := newRPCClient(*url)
-		var sec securityInfoResp
-		if err := client.call(ctx, "embedded.auth.getSecurityInfo", []any{}, &sec); err != nil {
+		var targetInfo authInfoResp
+		if err := client.call(ctx, "embedded.auth.getAuthInfo", []any{legKP.Address.String()}, &targetInfo); err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
+			return 1
+		}
+		if targetInfo.HasRecord && targetInfo.ActiveAlgId != 0 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s already has an active PQ key (alg 0x%02x); use 'auth rotate' instead\n", legKP.Address, targetInfo.ActiveAlgId)
+			return 1
+		}
+		if targetInfo.HasRecord && targetInfo.PendingEffectiveHeight != 0 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s already has a pending rotation effective at height %d\n", legKP.Address, targetInfo.PendingEffectiveHeight)
+			return 1
+		}
+		if targetInfo.HasRecord && targetInfo.RotationNonce == math.MaxUint64 {
+			_, _ = fmt.Fprintf(stderr, "error: target %s rotation nonce exhausted\n", legKP.Address)
 			return 1
 		}
 		var exp exposureResp
@@ -953,14 +1225,15 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 		}
 
 		bundle, err := pokos.BuildPoKoSRescue(edSeed, destPQ, pokos.RescueRequest{
-			ChainIdentifier:     exp.ChainIdentifier,
-			GenesisMomentumHash: genHash,
-			TargetAddress:       legKP.Address,
-			SenderAddress:       senderSigner.SignerAddress(),
-			SenderHeight:        nextH,
-			HasExposedPK:        hasExp,
-			ExpectedPubKeyA:     expectedPK,
-			SunsetActive:        sec.LegacyCryptoSunsetSporkActive,
+			ChainIdentifier:       exp.ChainIdentifier,
+			GenesisMomentumHash:   genHash,
+			TargetAddress:         legKP.Address,
+			SenderAddress:         senderSigner.SignerAddress(),
+			SenderHeight:          nextH,
+			ExpectedRotationNonce: targetInfo.RotationNonce,
+			HasExposedPK:          hasExp,
+			ExpectedPubKeyA:       expectedPK,
+			SunsetActive:          sec.nextContractReceiveSunsetActive(),
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -972,8 +1245,9 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			return 1
 		}
 		txHash, err := buildSignAndPublishUserSendPinned(ctx, client, senderSigner, types.AuthRegistryContract, calldata, bundle.ProofWitness, true, false, &pinnedSenderState{
-			height:   nextH,
-			prevHash: senderPrevHash,
+			height:                     nextH,
+			prevHash:                   senderPrevHash,
+			requirePreSunsetDestHybrid: bundle.AlgID == crypto.AlgHybridEdMLDSA44,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -1055,9 +1329,10 @@ func runAuthCmd(ctx context.Context, sub string, args []string, stdout, stderr i
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
-		txHash, err := buildSignAndPublishUserSendPinned(ctx, client, hybridKP, types.AuthRegistryContract, calldata, nil, true, sec.LegacyCryptoSunsetSporkActive, &pinnedSenderState{
-			height:   nextH,
-			prevHash: senderPrevHash,
+		txHash, err := buildSignAndPublishUserSendPinned(ctx, client, hybridKP, types.AuthRegistryContract, calldata, nil, true, sec.nextInclusionSunsetActive(), &pinnedSenderState{
+			height:                nextH,
+			prevHash:              senderPrevHash,
+			autoSunsetHybridStrip: true,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -1102,6 +1377,7 @@ func runPillarCmd(ctx context.Context, sub string, args []string, stdout, stderr
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(signer)
 		calldata, err := pillar.ABI().PackMethod("SetMaxProtocolVersion", uint16(*ver))
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -1145,6 +1421,7 @@ func runPillarCmd(ctx context.Context, sub string, args []string, stdout, stderr
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(signer)
 		calldata, err := pillar.ABI().PackMethod("TransferStakeAddress", *name, newStakeAddr)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
@@ -1196,6 +1473,7 @@ func runPillarCmd(ctx context.Context, sub string, args []string, stdout, stderr
 			_, _ = fmt.Fprintf(stderr, "error: %v\n", err)
 			return 1
 		}
+		defer zeroizeBlockSigner(senderSigner)
 
 		consKS := ks
 		if *consKeyfile != "" && filepath.Clean(*consKeyfile) != filepath.Clean(*keyfile) {
@@ -1274,8 +1552,12 @@ func runPillarCmd(ctx context.Context, sub string, args []string, stdout, stderr
 				}
 				mlkemTmpPath = tmpF.Name()
 				_ = tmpF.Chmod(0o600)
-				seedHex := hex.EncodeToString(dk.Bytes())
-				_, wErr := tmpF.Write([]byte(seedHex))
+				dkBytes := dk.Bytes()
+				seedHexBuf := make([]byte, hex.EncodedLen(len(dkBytes)))
+				hex.Encode(seedHexBuf, dkBytes)
+				clear(dkBytes)
+				_, wErr := tmpF.Write(seedHexBuf)
+				clear(seedHexBuf)
 				sErr := tmpF.Sync()
 				cErr := tmpF.Close()
 				if wErr != nil || sErr != nil || cErr != nil {

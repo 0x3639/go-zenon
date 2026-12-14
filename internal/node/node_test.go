@@ -26,6 +26,7 @@ import (
 	"github.com/0x3639/go-zenon-v1/internal/common"
 	"github.com/0x3639/go-zenon-v1/internal/crypto"
 	"github.com/0x3639/go-zenon-v1/internal/genesis"
+	"github.com/0x3639/go-zenon-v1/internal/nom"
 	"github.com/0x3639/go-zenon-v1/internal/p2p/switcher"
 	"github.com/0x3639/go-zenon-v1/internal/pow"
 	"github.com/0x3639/go-zenon-v1/internal/rpc"
@@ -1939,4 +1940,561 @@ func TestNodePQSeedersAndProducerAlgIDAndClassicalAuthGuard(t *testing.T) {
 		t.Fatalf("unexpected catching-up rotated Pillar signer: %+v", n3.producerSigner)
 	}
 	_ = n3.Stop()
+}
+
+func TestTier4NodeSunsetAnchorTransportAndNonZeroIndexProducerRotation(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	pillarKS, err := wallet.NewRandomKeyStore()
+	if err != nil {
+		t.Fatalf("NewRandomKeyStore: %v", err)
+	}
+	defer pillarKS.Zeroize()
+	pillarKP0, err := pillarKS.DeriveForIndexPath(0)
+	if err != nil {
+		t.Fatalf("DeriveForIndexPath(0): %v", err)
+	}
+	defer pillarKP0.Zeroize()
+	rotatedPQ2, err := pillarKS.DerivePQForIndex(crypto.AlgMLDSA44, 2)
+	if err != nil {
+		t.Fatalf("DerivePQForIndex(2): %v", err)
+	}
+	defer rotatedPQ2.Zeroize()
+
+	pillarV2KF, err := pillarKS.EncryptV2("pillar-pw", crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("EncryptV2: %v", err)
+	}
+	pillarKFPath := filepath.Join(dir, "pillar-v2.key")
+	if err := pillarV2KF.Write(pillarKFPath); err != nil {
+		t.Fatalf("pillarV2KF.Write: %v", err)
+	}
+
+	sporkKP := NewDeterministicKeyPair(79)
+	genCfg, err := BuildTestGenesis(78, 1700000000, []*wallet.KeyPair{pillarKP0}, sporkKP, nil, nil)
+	if err != nil {
+		t.Fatalf("BuildTestGenesis: %v", err)
+	}
+
+	// 1. T4-04: Custom Libp2pSporkID / LegacyCryptoSunsetSporkID + SunsetAnchorCheckpoint.Enabled == true
+	//    at height 1 MUST boot directly into pure-PQ /znn/tls-pq/1.0.0 libp2p and bind selfNodeID to pqNetKey.NodeID()!
+	customParams, err := common.AlphanetParams().With(func(c *common.ProtocolParamsConfig) {
+		c.ChainIdentifier = 78
+		c.GenesisTimestampSec = 1700000000
+		c.Phase1ASporksEnabled = true
+		c.Libp2pSporkID = [32]byte{0xa1, 0xb2, 0xc3}
+		c.ImplementedSporks[4].ID = c.Libp2pSporkID
+		c.LegacyCryptoSunsetSporkID = [32]byte{0xd4, 0xe5, 0xf6}
+		c.Phase1ASporks[2].ID = c.LegacyCryptoSunsetSporkID
+		c.SunsetAnchor = common.SunsetAnchorCheckpoint{
+			Enabled:       true,
+			Height:        100,
+			MomentumHash:  [32]byte{0x11},
+			StateRoot:     [32]byte{0x22},
+			CommitteeHash: [32]byte{0x33},
+		}
+	})
+	if err != nil {
+		t.Fatalf("customParams: %v", err)
+	}
+
+	emptyPeerstore := ""
+	cfgSunset := DefaultConfig()
+	cfgSunset.DataPath = filepath.Join(dir, "sunset-anchor-node")
+	cfgSunset.WalletPath = filepath.Join(cfgSunset.DataPath, "wallet")
+	cfgSunset.RPC.EnableHTTP = true
+	cfgSunset.RPC.EnableWS = false
+	cfgSunset.RPC.HTTPHost = "127.0.0.1"
+	cfgSunset.RPC.HTTPPort = 0
+	cfgSunset.Net.ListenHost = "127.0.0.1"
+	cfgSunset.Net.ListenPort = 0
+	cfgSunset.Net.P2PBackend = switcher.ModeAuto
+	cfgSunset.Net.UsePQIdentity = false
+	cfgSunset.Net.Seeders = nil
+	cfgSunset.Net.PQSeeders = nil
+	cfgSunset.Net.PeerstoreDir = &emptyPeerstore
+
+	nSunset, err := New(cfgSunset, Options{
+		GenesisConfig:    genCfg,
+		Params:           customParams,
+		DisableDiscovery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nSunset): %v", err)
+	}
+	if err := nSunset.Start(context.Background()); err != nil {
+		t.Fatalf("nSunset.Start: %v", err)
+	}
+	nSunset.stateMu.RLock()
+	gotSelfID := nSunset.selfNodeID
+	wantPQID := nSunset.pqNetKey.NodeID()
+	p2pSrv := nSunset.p2pServer
+	nSunset.stateMu.RUnlock()
+	if p2pSrv == nil || p2pSrv.ActiveBackend() != switcher.ModeLibp2p {
+		_ = nSunset.Stop()
+		t.Fatalf("SunsetAnchor node active backend = %v, want %q", p2pSrv, switcher.ModeLibp2p)
+	}
+	if gotSelfID != wantPQID {
+		_ = nSunset.Stop()
+		t.Fatalf("SunsetAnchor node selfNodeID = %s, want PQ NodeID %s", gotSelfID.Hex(), wantPQID.Hex())
+	}
+	if !strings.Contains(nSunset.SelfPQDialAddr(), "/p2p/") {
+		_ = nSunset.Stop()
+		t.Fatalf("SunsetAnchor node SelfPQDialAddr = %q, want /p2p/ multiaddr", nSunset.SelfPQDialAddr())
+	}
+	resp, err := http.Post("http://"+nSunset.HTTPAddr(), "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"stats.networkInfo","params":[]}`))
+	if err != nil {
+		_ = nSunset.Stop()
+		t.Fatalf("stats.networkInfo POST: %v", err)
+	}
+	bodyBytes, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	var netEnv struct {
+		Result rpc.NetworkInfoResponse `json:"result"`
+	}
+	if err := json.Unmarshal(bodyBytes, &netEnv); err != nil {
+		_ = nSunset.Stop()
+		t.Fatalf("unmarshal stats.networkInfo: %v", err)
+	}
+	if netEnv.Result.Self.PublicKey != wantPQID.Hex() || netEnv.Result.Self.PQPublicKey != wantPQID.Hex() {
+		_ = nSunset.Stop()
+		t.Fatalf("SunsetAnchor stats.networkInfo Self = %+v, want PublicKey & PQPublicKey == %s", netEnv.Result.Self, wantPQID.Hex())
+	}
+	_ = nSunset.Stop()
+
+	// Also verify DisableP2P fallback sets selfNodeID = pqNetKey.NodeID() when SunsetAnchor is enabled.
+	cfgSunsetNoP2P := cfgSunset.Clone()
+	cfgSunsetNoP2P.DataPath = filepath.Join(dir, "sunset-nop2p-node")
+	cfgSunsetNoP2P.WalletPath = filepath.Join(cfgSunsetNoP2P.DataPath, "wallet")
+	cfgSunsetNoP2P.RPC.EnableHTTP = false
+	nNoP2P, err := New(cfgSunsetNoP2P, Options{
+		GenesisConfig:    genCfg,
+		Params:           customParams,
+		DisableP2P:       true,
+		DisableDiscovery: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nNoP2P): %v", err)
+	}
+	if err := nNoP2P.Start(context.Background()); err != nil {
+		t.Fatalf("nNoP2P.Start: %v", err)
+	}
+	nNoP2P.stateMu.RLock()
+	noP2PSelf := nNoP2P.selfNodeID
+	noP2PPQ := nNoP2P.pqNetKey.NodeID()
+	nNoP2P.stateMu.RUnlock()
+	_ = nNoP2P.Stop()
+	if noP2PSelf != noP2PPQ {
+		t.Fatalf("DisableP2P SunsetAnchor selfNodeID = %s, want %s", noP2PSelf.Hex(), noP2PPQ.Hex())
+	}
+
+	// 2. T4-05: Non-pc.Index PQ rotation discovery across BOTH live SyncProducerSignerFromChain
+	//    AND cold daemon restart (initProducerKey) when classical 0x00 Pillar rotates to PQ index 2!
+	rotRec := chain.AuthRecord{
+		ActiveAlgId:      crypto.AlgMLDSA44,
+		ActivePublicKey:  rotatedPQ2.PublicKeyWire()[1:],
+		ActivePubKeyHash: crypto.SHA3256(rotatedPQ2.PublicKeyWire()),
+		RotationNonce:    1,
+	}
+	encRotRec, err := chain.EncodeAuthRecord(rotRec)
+	if err != nil {
+		t.Fatalf("EncodeAuthRecord: %v", err)
+	}
+
+	// 2a. Live hot-swap via SyncProducerSignerFromChain: boot unrotated at Ed25519 index 0,
+	//     commit Momentum 2 writing the index-2 ML-DSA-44 AuthRecord to Pebble, and verify hot-swap!
+	cfgRotLive := DefaultConfig()
+	cfgRotLive.DataPath = filepath.Join(dir, "rot-live-node")
+	cfgRotLive.WalletPath = filepath.Join(cfgRotLive.DataPath, "wallet")
+	cfgRotLive.RPC.EnableHTTP = false
+	cfgRotLive.RPC.EnableWS = false
+	cfgRotLive.Net.PeerstoreDir = &emptyPeerstore
+	cfgRotLive.Producer = &ProducerConfig{
+		Address:     pillarKP0.Address.String(),
+		Index:       0,
+		KeyFilePath: pillarKFPath,
+		Password:    "pillar-pw",
+	}
+	nLive, err := New(cfgRotLive, Options{
+		GenesisConfig:       genCfg,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nLive): %v", err)
+	}
+	if err := nLive.Start(context.Background()); err != nil {
+		t.Fatalf("nLive.Start: %v", err)
+	}
+	if nLive.producerSigner.AlgID() != crypto.AlgEd25519 {
+		_ = nLive.Stop()
+		t.Fatalf("initial nLive signer alg = 0x%02x, want Ed25519", nLive.producerSigner.AlgID())
+	}
+
+	mp := nLive.momentumPool
+	ms1, rel1 := mp.GetFrontierMomentumStore()
+	m1, err := ms1.FrontierHeader()
+	rel1()
+	if err != nil || m1 == nil {
+		_ = nLive.Stop()
+		t.Fatalf("FrontierHeader: %v", err)
+	}
+	recStorageKey := chain.AuthRecordStorageKey(pillarKP0.Address)
+	fullKey := make([]byte, 1+types.AddressSize+1+len(recStorageKey))
+	fullKey[0] = chain.PrefixMomentumAccountStore
+	copy(fullKey[1:], types.AuthRegistryContract[:])
+	fullKey[1+types.AddressSize] = chain.PrefixAccountContractStorage
+	copy(fullKey[1+types.AddressSize+1:], recStorageKey[:])
+
+	patch2 := storage.NewPatch()
+	patch2.Put(fullKey, encRotRec)
+	m2 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: m1.ChainIdentifier,
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   m1.TimestampUnix + 10,
+		ChangesHash:     patch2.PatchHash(),
+		PublicKey:       pillarKP0.PublicKeyV1(),
+	}
+	m2.Hash = m2.ComputeHash()
+	sig2, _ := pillarKP0.SignV1(m2.Hash[:])
+	m2.Signature = sig2
+	if err := mp.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: m2},
+		Changes:  patch2,
+	}); err != nil {
+		_ = nLive.Stop()
+		t.Fatalf("commit momentum 2 with index-2 AuthRecord: %v", err)
+	}
+
+	if err := nLive.SyncProducerSignerFromChain(); err != nil {
+		_ = nLive.Stop()
+		t.Fatalf("SyncProducerSignerFromChain: %v", err)
+	}
+	nLive.stateMu.RLock()
+	swapped := nLive.producerSigner
+	nLive.stateMu.RUnlock()
+	if swapped == nil ||
+		swapped.AlgID() != crypto.AlgMLDSA44 ||
+		swapped.SignerAddress() != pillarKP0.Address ||
+		!bytes.Equal(swapped.PublicKeyWire(), rotatedPQ2.PublicKeyWire()) {
+		_ = nLive.Stop()
+		t.Fatalf("live SyncProducerSignerFromChain failed to hot-swap to index-2 ML-DSA-44 key: %+v", swapped)
+	}
+	if err := nLive.Stop(); err != nil {
+		t.Fatalf("nLive.Stop: %v", err)
+	}
+
+	// 2b. Cold daemon restart on the same persisted Pebble DataPath with Producer.Index = 0 and AlgID = nil:
+	//     initProducerKey MUST discover the index-2 ML-DSA-44 key matching the on-chain AuthRecord!
+	nCold, err := New(cfgRotLive.Clone(), Options{
+		GenesisConfig:       genCfg,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nCold): %v", err)
+	}
+	if err := nCold.Start(context.Background()); err != nil {
+		t.Fatalf("nCold.Start on persisted rotated DataPath: %v", err)
+	}
+	defer func() { _ = nCold.Stop() }()
+	if nCold.producerSigner == nil ||
+		nCold.producerSigner.AlgID() != crypto.AlgMLDSA44 ||
+		nCold.producerSigner.SignerAddress() != pillarKP0.Address ||
+		!bytes.Equal(nCold.producerSigner.PublicKeyWire(), rotatedPQ2.PublicKeyWire()) {
+		t.Fatalf("cold-start rotated producerSigner mismatch: alg=0x%02x addr=%s",
+			nCold.producerSigner.AlgID(), nCold.producerSigner.SignerAddress())
+	}
+	if err := nCold.Stop(); err != nil {
+		t.Fatalf("nCold.Stop: %v", err)
+	}
+
+	// 2c. Standalone 256-bit PQ seed keyfile (DefaultAlgID == ML-DSA-44 0x01, len(Entropy) == 0)
+	//     with an active FN-DSA-512 (0x02) key at index 2 for classical 0x00 pillarKP0.Address
+	//     and omitted Producer.AlgID (nil): BOTH live SyncProducerSignerFromChain AND cold daemon
+	//     restart MUST resolve effAlg = 0x02 from the on-chain AuthRecord!
+	standalonePQKS, err := wallet.NewRandomPQSeedKeyStore(crypto.AlgMLDSA44)
+	if err != nil {
+		t.Fatalf("NewRandomPQSeedKeyStore(standalone): %v", err)
+	}
+	defer standalonePQKS.Zeroize()
+	standaloneFN2, err := standalonePQKS.DerivePQForIndex(crypto.AlgFNDSA512, 2)
+	if err != nil {
+		t.Fatalf("DerivePQForIndex(FN-DSA-512, 2): %v", err)
+	}
+	defer standaloneFN2.Zeroize()
+	standaloneKF, err := standalonePQKS.Encrypt("standalone-pw")
+	if err != nil {
+		t.Fatalf("standalonePQKS.Encrypt: %v", err)
+	}
+	standaloneKFPath := filepath.Join(dir, "standalone-pq.key")
+	if err := standaloneKF.Write(standaloneKFPath); err != nil {
+		t.Fatalf("standaloneKF.Write: %v", err)
+	}
+
+	// Boot a temporary node on a fresh DataPath using pillarKFPath to commit Momentum 2 writing the FN-DSA-512 index-2 AuthRecord.
+	cfgStandalone := cfgRotLive.Clone()
+	cfgStandalone.DataPath = filepath.Join(dir, "rot-standalone-node")
+	cfgStandalone.WalletPath = filepath.Join(cfgStandalone.DataPath, "wallet")
+	nSeedFN, err := New(cfgStandalone, Options{
+		GenesisConfig:       genCfg,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nSeedFN): %v", err)
+	}
+	if err := nSeedFN.Start(context.Background()); err != nil {
+		t.Fatalf("nSeedFN.Start: %v", err)
+	}
+	fnRec := chain.AuthRecord{
+		ActiveAlgId:      crypto.AlgFNDSA512,
+		ActivePublicKey:  standaloneFN2.PublicKeyWire()[1:],
+		ActivePubKeyHash: crypto.SHA3256(standaloneFN2.PublicKeyWire()),
+		RotationNonce:    1,
+	}
+	encFNRec, err := chain.EncodeAuthRecord(fnRec)
+	if err != nil {
+		_ = nSeedFN.Stop()
+		t.Fatalf("EncodeAuthRecord(fnRec): %v", err)
+	}
+	fnPatch2 := storage.NewPatch()
+	fnPatch2.Put(fullKey, encFNRec)
+	fnM2 := &nom.Momentum{
+		Version:         1,
+		ChainIdentifier: m1.ChainIdentifier,
+		PreviousHash:    m1.Hash,
+		Height:          2,
+		TimestampUnix:   m1.TimestampUnix + 10,
+		ChangesHash:     fnPatch2.PatchHash(),
+		PublicKey:       pillarKP0.PublicKeyV1(),
+	}
+	fnM2.Hash = fnM2.ComputeHash()
+	fnSig2, _ := pillarKP0.SignV1(fnM2.Hash[:])
+	fnM2.Signature = fnSig2
+	if err := nSeedFN.momentumPool.AddMomentumTransaction(&chain.MomentumTransaction{
+		Detailed: &nom.DetailedMomentum{Momentum: fnM2},
+		Changes:  fnPatch2,
+	}); err != nil {
+		_ = nSeedFN.Stop()
+		t.Fatalf("commit FN-DSA-512 index-2 AuthRecord momentum: %v", err)
+	}
+	if err := nSeedFN.Stop(); err != nil {
+		t.Fatalf("nSeedFN.Stop: %v", err)
+	}
+
+	// Now cold-start with the standalone ML-DSA-44-default PQ keyfile, Index = 0, AlgID = nil!
+	cfgStandalone.Producer = &ProducerConfig{
+		Address:     pillarKP0.Address.String(),
+		Index:       0,
+		AlgID:       nil,
+		KeyFilePath: standaloneKFPath,
+		Password:    "standalone-pw",
+	}
+	nStandaloneCold, err := New(cfgStandalone, Options{
+		GenesisConfig:       genCfg,
+		DisableP2P:          true,
+		DisableDiscovery:    true,
+		DisableAutoSlotLoop: true,
+	})
+	if err != nil {
+		t.Fatalf("New(nStandaloneCold): %v", err)
+	}
+	if err := nStandaloneCold.Start(context.Background()); err != nil {
+		t.Fatalf("nStandaloneCold.Start with FN-DSA-512 index-2 on ML-DSA-44-default standalone keyfile: %v", err)
+	}
+	defer func() { _ = nStandaloneCold.Stop() }()
+	if nStandaloneCold.producerSigner == nil ||
+		nStandaloneCold.producerSigner.AlgID() != crypto.AlgFNDSA512 ||
+		nStandaloneCold.producerSigner.SignerAddress() != pillarKP0.Address ||
+		!bytes.Equal(nStandaloneCold.producerSigner.PublicKeyWire(), standaloneFN2.PublicKeyWire()) {
+		t.Fatalf("standalone PQ cold-start producerSigner mismatch: alg=0x%02x addr=%s",
+			nStandaloneCold.producerSigner.AlgID(), nStandaloneCold.producerSigner.SignerAddress())
+	}
+	if err := nStandaloneCold.Stop(); err != nil {
+		t.Fatalf("nStandaloneCold.Stop: %v", err)
+	}
+
+	// 2d. T4-05 storage error propagation in initProducerKey:
+	//     Neither a FrontierHeader read failure nor a corrupt/unreadable AuthRecord in AuthRegistryContract
+	//     may silently select a stale ML-DSA key or fall back to Ed25519!
+	faultProdNode := func(mutatePatch func(h2Patch *storage.Patch), failMode string) {
+		faultEng := &nodeTier4FaultEngine{inner: storage.NewMemEngine()}
+		vs, vErr := storage.NewVersionedStore(faultEng, storage.DefaultVersionedOptions())
+		if vErr != nil {
+			t.Fatalf("NewVersionedStore: %v", vErr)
+		}
+		mpFault, mErr := chain.NewMomentumPool(chain.MomentumPoolConfig{
+			NomStore: vs,
+			Params:   common.AlphanetParams(),
+		})
+		if mErr != nil {
+			_ = vs.Close()
+			t.Fatalf("NewMomentumPool: %v", mErr)
+		}
+		defer func() {
+			_ = mpFault.Close()
+			_ = vs.Close()
+		}()
+		p1 := storage.NewPatch()
+		// Seed initial ML-DSA-44 index-0 AuthRecord at height 1.
+		pq0, _ := pillarKS.DerivePQForIndex(crypto.AlgMLDSA44, 0)
+		defer pq0.Zeroize()
+		initRec, _ := chain.EncodeAuthRecord(chain.AuthRecord{
+			ActiveAlgId:      crypto.AlgMLDSA44,
+			ActivePublicKey:  pq0.PublicKeyWire()[1:],
+			ActivePubKeyHash: crypto.SHA3256(pq0.PublicKeyWire()),
+			RotationNonce:    1,
+		})
+		p1.Put(fullKey, initRec)
+		gm1 := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			Height:          1,
+			TimestampUnix:   1700000000,
+			ChangesHash:     p1.PatchHash(),
+			PublicKey:       pillarKP0.PublicKeyV1(),
+		}
+		gm1.Hash = gm1.ComputeHash()
+		gs1, _ := pillarKP0.SignV1(gm1.Hash[:])
+		gm1.Signature = gs1
+		if err := mpFault.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: gm1},
+			Changes:  p1,
+		}); err != nil {
+			t.Fatalf("add gm1: %v", err)
+		}
+
+		p2 := storage.NewPatch()
+		mutatePatch(p2)
+		gm2 := &nom.Momentum{
+			Version:         1,
+			ChainIdentifier: 1,
+			PreviousHash:    gm1.Hash,
+			Height:          2,
+			TimestampUnix:   1700000010,
+			ChangesHash:     p2.PatchHash(),
+			PublicKey:       pillarKP0.PublicKeyV1(),
+		}
+		gm2.Hash = gm2.ComputeHash()
+		gs2, _ := pillarKP0.SignV1(gm2.Hash[:])
+		gm2.Signature = gs2
+		if err := mpFault.AddMomentumTransaction(&chain.MomentumTransaction{
+			Detailed: &nom.DetailedMomentum{Momentum: gm2},
+			Changes:  p2,
+		}); err != nil {
+			t.Fatalf("add gm2: %v", err)
+		}
+		switch failMode {
+		case "io_err":
+			var h2Key [9]byte
+			h2Key[0] = chain.PrefixEntryByHeight
+			binary.BigEndian.PutUint64(h2Key[1:9], 2)
+			suf := h2Key[:]
+			faultEng.failSuffix.Store(&suf)
+			defer faultEng.failSuffix.Store(nil)
+		case "not_found":
+			var h2Key [9]byte
+			h2Key[0] = chain.PrefixEntryByHeight
+			binary.BigEndian.PutUint64(h2Key[1:9], 2)
+			suf := h2Key[:]
+			faultEng.failNotFoundSuffix.Store(&suf)
+			defer faultEng.failNotFoundSuffix.Store(nil)
+		}
+
+		probeCfg := cfgRotLive.Clone()
+		probeNode := &Node{
+			cfg:          probeCfg,
+			momentumPool: mpFault,
+			walletMgr:    wallet.NewManager(t.TempDir()),
+		}
+		if err := probeNode.initProducerKey(); err == nil {
+			t.Fatalf("expected initProducerKey to fail closed (failMode=%q), but succeeded with signer alg=0x%02x",
+				failMode, probeNode.producerSigner.AlgID())
+		}
+	}
+
+	seedPendingRot := func(p2 *storage.Patch) {
+		pendRec, _ := chain.EncodeAuthRecord(chain.AuthRecord{
+			ActiveAlgId:            crypto.AlgMLDSA44,
+			ActivePublicKey:        rotatedPQ2.PublicKeyWire()[1:],
+			ActivePubKeyHash:       crypto.SHA3256(rotatedPQ2.PublicKeyWire()),
+			PendingAlgId:           crypto.AlgMLDSA44,
+			PendingPublicKey:       rotatedPQ2.PublicKeyWire()[1:],
+			PendingEffectiveHeight: 3,
+			RotationNonce:          2,
+		})
+		p2.Put(fullKey, pendRec)
+	}
+	// Case A1: FrontierHeader I/O failure at height 2 when pending rotation promotes index-2 key at height 3!
+	faultProdNode(seedPendingRot, "io_err")
+	// Case A2: Missing FrontierHeader (storage.ErrNotFound) at height 2!
+	faultProdNode(seedPendingRot, "not_found")
+	// Case B: Corrupt/unreadable AuthRecord bytes in AuthRegistryContract storage!
+	faultProdNode(func(p2 *storage.Patch) {
+		p2.Put(fullKey, []byte{0xde, 0xad})
+	}, "none")
+}
+
+type nodeTier4FaultEngine struct {
+	inner              storage.KVEngine
+	failSuffix         atomic.Pointer[[]byte]
+	failNotFoundSuffix atomic.Pointer[[]byte]
+}
+
+type nodeTier4FaultSnapshot struct {
+	inner storage.KVSnapshot
+	eng   *nodeTier4FaultEngine
+}
+
+func (e *nodeTier4FaultEngine) shouldFail(key []byte) bool {
+	suf := e.failSuffix.Load()
+	return suf != nil && len(*suf) > 0 && bytes.HasSuffix(key, *suf)
+}
+
+func (e *nodeTier4FaultEngine) shouldFailNotFound(key []byte) bool {
+	suf := e.failNotFoundSuffix.Load()
+	return suf != nil && len(*suf) > 0 && bytes.HasSuffix(key, *suf)
+}
+
+func (e *nodeTier4FaultEngine) Get(key []byte) ([]byte, io.Closer, error) {
+	if e.shouldFail(key) {
+		return nil, nil, errors.New("injected node tier4 kv read failure")
+	}
+	if e.shouldFailNotFound(key) {
+		return nil, nil, storage.ErrNotFound
+	}
+	return e.inner.Get(key)
+}
+
+func (e *nodeTier4FaultEngine) NewIter(l, u []byte) (storage.KVIterator, error) {
+	return e.inner.NewIter(l, u)
+}
+
+func (e *nodeTier4FaultEngine) NewSnapshot() storage.KVSnapshot {
+	return &nodeTier4FaultSnapshot{inner: e.inner.NewSnapshot(), eng: e}
+}
+
+func (e *nodeTier4FaultEngine) NewBatch() storage.KVBatch       { return e.inner.NewBatch() }
+func (e *nodeTier4FaultEngine) Compact(start, end []byte) error { return e.inner.Compact(start, end) }
+func (e *nodeTier4FaultEngine) Flush() error                    { return e.inner.Flush() }
+func (e *nodeTier4FaultEngine) Close() error                    { return e.inner.Close() }
+func (s *nodeTier4FaultSnapshot) Close() error                  { return s.inner.Close() }
+func (s *nodeTier4FaultSnapshot) NewIter(l, u []byte) (storage.KVIterator, error) {
+	return s.inner.NewIter(l, u)
+}
+func (s *nodeTier4FaultSnapshot) Get(key []byte) ([]byte, io.Closer, error) {
+	if s.eng.shouldFail(key) {
+		return nil, nil, errors.New("injected node tier4 snapshot read failure")
+	}
+	if s.eng.shouldFailNotFound(key) {
+		return nil, nil, storage.ErrNotFound
+	}
+	return s.inner.Get(key)
 }

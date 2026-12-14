@@ -581,7 +581,14 @@ func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.Acco
 		if b.MomentumPool != nil {
 			probe := blk.Copy()
 			probe.Amount = common.Uint256{0, 0, 0, uint64(1) << 63}
-			vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+			var vctx *verifier.Context
+			msNeg, relNeg := b.MomentumPool.GetFrontierMomentumStore()
+			if msNeg != nil {
+				defer relNeg()
+				vctx = verifier.NewStoreContext(msNeg, b.MomentumPool, b.AccountPool, b.params())
+			} else {
+				vctx = verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+			}
 			if err := verifier.VerifyAccountBlock(vctx, probe, true); err != nil {
 				if errors.Is(err, vmerr.ErrABAmountTooBig) || errors.Is(err, vmerr.ErrABDescendantMustBeZero) {
 					return &RPCError{Code: ErrCodeDefault, Message: vmerr.ErrABAmountNegative.Error()}
@@ -615,7 +622,7 @@ func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.Acco
 	}
 	defer rel()
 
-	vctx := verifier.NewPoolContext(b.MomentumPool, b.AccountPool, b.params())
+	vctx := verifier.NewStoreContext(ms, b.MomentumPool, b.AccountPool, b.params())
 	tx, err := b.Supervisor.ApplyBlock(vctx, blk, supervisor.ApplyOptions{
 		StrictPoW:            true,
 		ContractReceiveRules: true,
@@ -628,8 +635,16 @@ func publishRawTransactionAttempt(ctx context.Context, b *Backend, blk *nom.Acco
 	}
 	isDP := false
 	pF, pW := pow.MinResourcePrice, pow.MinResourcePrice
-	if frontier, fErr := ms.FrontierHeader(); fErr == nil && frontier != nil {
-		isDP = b.MomentumPool.SporkIndex().IsSporkActiveAt(frontier.Height, types.DynamicPlasmaSpork)
+	frontier, fErr := ms.FrontierHeaderChecked()
+	if fErr != nil {
+		return fErr
+	}
+	if frontier != nil {
+		mask, mErr := ms.SporkMaskAtHeight(frontier.Height, b.params())
+		if mErr != nil {
+			return mErr
+		}
+		isDP = (mask & uint64(pow.SporkBitDynamicPlasma)) != 0
 		pF, pW = pow.ActivePrices(frontier.Version, frontier.NextFusionPrice, frontier.NextWorkPrice)
 	}
 	if err := admit(tx, isDP, pF, pW); err != nil {

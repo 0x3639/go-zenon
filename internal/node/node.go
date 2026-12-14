@@ -547,7 +547,7 @@ func (n *Node) startLocked(ctx context.Context) error {
 		return fmt.Errorf("node: init ProtocolManager: %w", err)
 	}
 	initSelfID := nk.NodeID()
-	if n.cfg.Net.UsePQIdentity && pqNK != nil {
+	if (n.cfg.Net.UsePQIdentity || n.isSporkActiveLive(types.LegacyCryptoSunsetSpork)) && pqNK != nil {
 		initSelfID = pqNK.NodeID()
 	}
 	n.stateMu.Lock()
@@ -678,6 +678,16 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 		IsSporkActive: n.isSporkActiveLive,
 		PollInterval:  n.opts.SporkPollInterval,
 		Logger:        n.logger,
+		OnSwapped: func(active p2p.Server) {
+			if active == nil {
+				return
+			}
+			if id := active.SelfID(); !id.IsZero() {
+				n.stateMu.Lock()
+				n.selfNodeID = id
+				n.stateMu.Unlock()
+			}
+		},
 	}
 
 	sw, err := switcher.NewServer(swCfg)
@@ -689,6 +699,9 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 	}
 	n.stateMu.Lock()
 	n.p2pServer = sw
+	if swID := sw.SelfID(); !swID.IsZero() {
+		n.selfNodeID = swID
+	}
 	n.stateMu.Unlock()
 	return nil
 }
@@ -696,7 +709,28 @@ func (n *Node) startP2PLocked(ctx context.Context) error {
 func (n *Node) isSporkActiveLive(id types.SporkId) bool {
 	n.stateMu.RLock()
 	mp := n.momentumPool
+	params := n.params
 	n.stateMu.RUnlock()
+
+	isLibp2pQuery := id == types.Libp2pSpork
+	isSunsetQuery := id == types.LegacyCryptoSunsetSpork
+	if params != nil {
+		cfg := params.Config()
+		if isLibp2pQuery || id == types.SporkId(cfg.Libp2pSporkID) {
+			isLibp2pQuery = true
+			id = types.SporkId(cfg.Libp2pSporkID)
+		}
+		if isSunsetQuery || id == types.SporkId(cfg.LegacyCryptoSunsetSporkID) {
+			isSunsetQuery = true
+			id = types.SporkId(cfg.LegacyCryptoSunsetSporkID)
+		}
+		// Post-Spork-#14 checkpointed binaries (SunsetAnchor().Enabled == true)
+		// boot directly into pure-PQ /znn/tls-pq/1.0.0 libp2p transport even
+		// while syncing pre-anchor heights from genesis (Proof-First §2).
+		if params.SunsetAnchor().Enabled && (isLibp2pQuery || isSunsetQuery) {
+			return true
+		}
+	}
 	if mp == nil {
 		return false
 	}
@@ -1130,23 +1164,61 @@ func (n *Node) initProducerKey() error {
 		if err != nil {
 			return fmt.Errorf("node: invalid Producer.Address %q: %w", pc.Address, err)
 		}
-		// When AlgId is omitted on a PQ-default BIP-39 keyfile and targetAddr is an
-		// unrotated classical 0x00 address, default to Ed25519 unless an on-chain
-		// AuthRecord already rotates targetAddr to a PQ algorithm (R2-L4).
-		if pc.AlgID == nil && targetAddr[0] == types.UserAddrByte && len(ks.Entropy) > 0 {
-			if rec, hasRec := n.loadOnChainAuthRecord(targetAddr); hasRec {
-				if rec.PendingEffectiveHeight > 0 && rec.PendingAlgId != crypto.AlgEd25519 {
-					effAlg = rec.PendingAlgId
-				} else if rec.HasActiveKey() && rec.ActiveAlgId != crypto.AlgEd25519 {
+		rec, hasRec, recErr := n.loadOnChainAuthRecord(targetAddr)
+		if recErr != nil {
+			return fmt.Errorf("node: load on-chain AuthRecord for producer %s: %w", targetAddr, recErr)
+		}
+		// When AlgId is omitted:
+		//   - If an on-chain AuthRecord already specifies an active (or pending) PQ suite
+		//     for targetAddr (whether 0x00 or 0x02, and whether ks is BIP-39 or a standalone
+		//     256-bit PQ keyfile), adopt that on-chain PQ algorithm.
+		//   - Otherwise, on a PQ-default BIP-39 keyfile for an unrotated classical 0x00
+		//     address, default to Ed25519 (R2-L4).
+		if pc.AlgID == nil {
+			if hasRec {
+				if rec.HasActiveKey() && rec.ActiveAlgId != crypto.AlgEd25519 {
 					effAlg = rec.ActiveAlgId
-				} else {
+				} else if rec.PendingEffectiveHeight > 0 && rec.PendingAlgId != crypto.AlgEd25519 {
+					effAlg = rec.PendingAlgId
+				} else if targetAddr[0] == types.UserAddrByte && len(ks.Entropy) > 0 {
 					effAlg = crypto.AlgEd25519
 				}
-			} else {
+			} else if targetAddr[0] == types.UserAddrByte && len(ks.Entropy) > 0 {
 				effAlg = crypto.AlgEd25519
 			}
 		}
 		if effAlg != crypto.AlgEd25519 {
+			if hasRec && (rec.HasActiveKey() || rec.PendingEffectiveHeight > 0) {
+				pqKP, dErr := deriveMatchingPQSigner(ks, effAlg, pc.Index, func(rawPub []byte) bool {
+					if rec.HasActiveKey() && rec.ActiveAlgId == effAlg && bytes.Equal(rec.ActivePublicKey, rawPub) {
+						return true
+					}
+					if (!rec.HasActiveKey() || pc.AlgID != nil) && rec.PendingEffectiveHeight > 0 && rec.PendingAlgId == effAlg && bytes.Equal(rec.PendingPublicKey, rawPub) {
+						return true
+					}
+					return false
+				})
+				if dErr != nil {
+					return fmt.Errorf("node: derive PQ producer key (alg 0x%02x): %w", effAlg, dErr)
+				}
+				if pqKP == nil {
+					return fmt.Errorf("node: PQ producer key (alg 0x%02x, index %d) is not authorized for address %s", effAlg, pc.Index, targetAddr)
+				}
+				if pqKP.Address == targetAddr {
+					n.producerSigner = pqKP
+					n.ownsProdKey = true
+					return nil
+				}
+				bound, bErr := wallet.NewPQKeyPairForAddress(targetAddr, pqKP.Key)
+				if bErr != nil {
+					pqKP.Zeroize()
+					return fmt.Errorf("node: bind PQ producer key to address %s: %w", targetAddr, bErr)
+				}
+				n.producerSigner = bound
+				n.ownsProdKey = true
+				return nil
+			}
+
 			signer, dErr := ks.DeriveSignerForAlg(effAlg, pc.Index)
 			if dErr != nil {
 				return fmt.Errorf("node: derive PQ producer index %d (alg 0x%02x): %w", pc.Index, effAlg, dErr)
@@ -1167,11 +1239,15 @@ func (n *Node) initProducerKey() error {
 				n.ownsProdKey = true
 				return nil
 			}
-			// AuthRegistry-rotated classical 0x00 Pillar address signed by PQ key at pc.Index:
-			//   - If an on-chain AuthRecord exists for targetAddr, pqKP MUST match its active or pending key.
-			//   - If no on-chain AuthRecord exists yet (e.g. node catching up before H_rotation),
-			//     require either BIP-39 keyfile ownership of targetAddr OR an explicit Producer.AlgId opt-in.
-			if !n.isAuthorizedPQForClassicalProducer(ks, targetAddr, effAlg, pqKP.PublicKeyWire()[1:], pc.AlgID != nil) {
+			// AuthRegistry-rotated classical 0x00 Pillar address signed by PQ key before H_rotation
+			// (no on-chain AuthRecord yet): require either BIP-39 keyfile ownership of targetAddr
+			// OR an explicit Producer.AlgId opt-in.
+			authOK, authErr := n.isAuthorizedPQForClassicalProducer(ks, targetAddr, effAlg, pqKP.PublicKeyWire()[1:], pc.AlgID != nil)
+			if authErr != nil {
+				pqKP.Zeroize()
+				return fmt.Errorf("node: verify PQ producer authorization for %s: %w", targetAddr, authErr)
+			}
+			if !authOK {
 				pqKP.Zeroize()
 				return fmt.Errorf("node: PQ producer key (alg 0x%02x, index %d) is not authorized for classical address %s", effAlg, pc.Index, targetAddr)
 			}
@@ -1232,50 +1308,96 @@ func (n *Node) initProducerKey() error {
 	return nil
 }
 
-func (n *Node) loadOnChainAuthRecord(targetAddr types.Address) (chain.AuthRecord, bool) {
+func deriveMatchingPQSigner(
+	ks *wallet.KeyStore,
+	algID uint8,
+	preferredIdx uint32,
+	match func(rawPub []byte) bool,
+) (*wallet.PQKeyPair, error) {
+	tryIdx := func(idx uint32) (*wallet.PQKeyPair, bool, error) {
+		derived, dErr := ks.DeriveSignerForAlg(algID, idx)
+		if dErr != nil {
+			return nil, false, dErr
+		}
+		pqKP, ok := derived.(*wallet.PQKeyPair)
+		if !ok || pqKP == nil {
+			return nil, false, nil
+		}
+		wire := pqKP.PublicKeyWire()
+		if len(wire) > 1 && match(wire[1:]) {
+			return pqKP, true, nil
+		}
+		pqKP.Zeroize()
+		return nil, false, nil
+	}
+	if pqKP, ok, err := tryIdx(preferredIdx); err != nil || ok {
+		return pqKP, err
+	}
+	for idx := uint32(0); idx < wallet.MaxSearchIndex; idx++ {
+		if idx == preferredIdx {
+			continue
+		}
+		if pqKP, ok, err := tryIdx(idx); err != nil || ok {
+			return pqKP, err
+		}
+	}
+	return nil, nil
+}
+
+func (n *Node) loadOnChainAuthRecord(targetAddr types.Address) (chain.AuthRecord, bool, error) {
 	if n.momentumPool == nil {
-		return chain.AuthRecord{}, false
+		return chain.AuthRecord{}, false, nil
 	}
 	ms, rel := n.momentumPool.GetFrontierMomentumStore()
 	if ms == nil {
-		return chain.AuthRecord{}, false
+		return chain.AuthRecord{}, false, nil
 	}
 	defer rel()
-	recKey := chain.AuthRecordStorageKey(targetAddr)
-	rawRec, exists, err := ms.GetAccountStore(types.AuthRegistryContract).GetStorage(recKey[:])
-	if err != nil || !exists || len(rawRec) == 0 {
-		return chain.AuthRecord{}, false
+	frontier, fErr := ms.FrontierHeaderChecked()
+	if fErr != nil {
+		return chain.AuthRecord{}, false, fErr
 	}
-	rec, err := chain.DecodeAuthRecord(rawRec)
+	nextIncH := uint64(1)
+	if frontier != nil {
+		nextIncH = frontier.Height + 1
+	}
+	rec, ok, err := ms.EffectiveAuthRecordAt(targetAddr, nextIncH)
 	if err != nil {
-		return chain.AuthRecord{}, false
+		return chain.AuthRecord{}, false, err
 	}
-	return rec, rec.HasActiveKey() || rec.PendingEffectiveHeight > 0
+	if !ok {
+		return chain.AuthRecord{}, false, nil
+	}
+	return rec, rec.HasActiveKey() || rec.PendingEffectiveHeight > 0, nil
 }
 
-func (n *Node) isAuthorizedPQForClassicalProducer(ks *wallet.KeyStore, targetAddr types.Address, algID uint8, rawPub []byte, explicitAlg bool) bool {
+func (n *Node) isAuthorizedPQForClassicalProducer(ks *wallet.KeyStore, targetAddr types.Address, algID uint8, rawPub []byte, explicitAlg bool) (bool, error) {
 	if targetAddr[0] != types.UserAddrByte {
-		return false
+		return false, nil
 	}
-	if rec, hasRec := n.loadOnChainAuthRecord(targetAddr); hasRec {
+	rec, hasRec, err := n.loadOnChainAuthRecord(targetAddr)
+	if err != nil {
+		return false, err
+	}
+	if hasRec {
 		if rec.ActiveAlgId == algID && bytes.Equal(rec.ActivePublicKey, rawPub) {
-			return true
+			return true, nil
 		}
 		if rec.PendingAlgId == algID && bytes.Equal(rec.PendingPublicKey, rawPub) {
-			return true
+			return true, nil
 		}
-		return false
+		return false, nil
 	}
 	if explicitAlg {
-		return true
+		return true, nil
 	}
 	if ks != nil {
 		if legKP, _, err := ks.FindAddress(targetAddr, wallet.MaxSearchIndex); err == nil && legKP != nil {
 			legKP.Zeroize()
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, nil
 }
 
 // Stop executes the strict reverse-topological idempotent teardown
@@ -1642,8 +1764,12 @@ func (n *Node) SyncProducerSignerFromChain() error {
 	if ms == nil {
 		return nil
 	}
-	frontier, fErr := ms.Frontier()
-	if fErr != nil || frontier == nil {
+	frontier, fErr := ms.FrontierHeaderChecked()
+	if fErr != nil {
+		rel()
+		return fErr
+	}
+	if frontier == nil {
 		rel()
 		return nil
 	}
@@ -1698,16 +1824,13 @@ func (n *Node) SyncProducerSignerFromChain() error {
 	if err != nil {
 		return err
 	}
-	derived, dErr := ks.DeriveSignerForAlg(effRec.ActiveAlgId, pc.Index)
+	pqKP, dErr := deriveMatchingPQSigner(ks, effRec.ActiveAlgId, pc.Index, func(rawPub []byte) bool {
+		return bytes.Equal(rawPub, effRec.ActivePublicKey)
+	})
 	if dErr != nil {
 		return dErr
 	}
-	pqKP, _ := derived.(*wallet.PQKeyPair)
 	if pqKP == nil {
-		return nil
-	}
-	if !bytes.Equal(pqKP.PublicKeyWire()[1:], effRec.ActivePublicKey) {
-		pqKP.Zeroize()
 		return nil
 	}
 	var nextSigner wallet.BlockSigner = pqKP

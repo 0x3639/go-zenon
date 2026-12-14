@@ -1492,17 +1492,35 @@ func (ap *AccountPool) addAccountBlockTransaction(ticket *AdmissionTicket, tx *A
 			}
 			// Bind Dynamic Plasma frontier prices and any requested 1-step parent
 			// grace directly to the SAME admission FrontierView that supplies
-			// admittedAt, so a concurrent canonical commit between ApplyBlock and
-			// insertion can never widen parent grace beyond 1 momentum or grant a
-			// Case-2 TTL reset to a block underpriced at admittedAt.
+			// admittedAt (routing DynamicPlasmaSpork through helperParams), so a
+			// concurrent canonical commit between ApplyBlock and insertion can never
+			// widen parent grace beyond 1 momentum or override custom spork IDs.
 			if sporkIdx != nil {
-				effIsDP = sporkIdx.IsSporkActiveAt(view.Height, types.DynamicPlasmaSpork)
+				ackMask, ackMaskErr := ms.SporkMaskAtHeight(view.Height, helperParams)
+				if ackMaskErr != nil {
+					view.Release()
+					ap.mu.Unlock()
+					return ackMaskErr
+				}
+				effIsDP = (ackMask & common.SporkBitDynamicPlasma) != 0
 				if effIsDP {
-					if fm, fmErr := ms.FrontierHeader(); fmErr == nil && fm != nil {
+					fm, fmErr := ms.FrontierHeaderChecked()
+					if fmErr != nil {
+						view.Release()
+						ap.mu.Unlock()
+						return fmErr
+					}
+					if fm != nil {
 						effPF, effPW = pow.ActivePrices(fm.Version, fm.NextFusionPrice, fm.NextWorkPrice)
 						if grace.FusionPrice >= pow.MinResourcePrice && grace.WorkPrice >= pow.MinResourcePrice {
 							effGrace = PriceGrace{}
-							if pPF, pPW, ok, pErr := ms.FrontierParentPrices(); pErr == nil && ok {
+							pPF, pPW, ok, pErr := ms.FrontierParentPrices()
+							if pErr != nil {
+								view.Release()
+								ap.mu.Unlock()
+								return pErr
+							}
+							if ok {
 								effGrace.FusionPrice, effGrace.WorkPrice = pPF, pPW
 							}
 						}
@@ -2606,8 +2624,12 @@ func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) 
 		return nil, 0
 	}
 	var rollbackSeq *atomic.Uint64
+	dpSporkID := sporkIdx.DynamicPlasmaSporkID()
 	if h := ap.momHelpers.Load(); h != nil {
 		rollbackSeq = h.rollbackSeq
+		if h.params != nil {
+			dpSporkID = types.SporkId(h.params.Config().DynamicPlasmaSporkID)
+		}
 	}
 
 	ap.mu.Lock()
@@ -2626,7 +2648,7 @@ func (ap *AccountPool) pruneExpiredAtLiveFrontierDeferred(sporkIdx *SporkIndex) 
 	}
 	curH := view.Height
 	view.Release()
-	if curH <= 1 || !sporkIdx.IsSporkActiveAt(curH, types.DynamicPlasmaSpork) {
+	if curH <= 1 || !sporkIdx.IsSporkActiveAt(curH, dpSporkID) {
 		ap.mu.Unlock()
 		return nil, 0
 	}

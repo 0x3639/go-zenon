@@ -176,6 +176,8 @@ func NewMomentumPool(cfg MomentumPoolConfig) (*MomentumPool, error) {
 	sporkIdx := cfg.SporkIndex
 	if sporkIdx == nil {
 		sporkIdx = NewSporkIndex(params)
+	} else {
+		sporkIdx.SyncMaskParams(params)
 	}
 	timeIdx := cfg.TimestampIndex
 	if timeIdx == nil {
@@ -1674,7 +1676,7 @@ func (mp *MomentumPool) pruneStaleAccountPoolAfterCommit(newFrontierH uint64) []
 	if mp.accountPool == nil || newFrontierH <= 1 || mp.accountPool.UncommittedBlockCount() == 0 {
 		return nil
 	}
-	if !mp.sporkIdx.IsSporkActiveAt(newFrontierH, types.DynamicPlasmaSpork) {
+	if !mp.sporkIdx.IsSporkActiveAt(newFrontierH, mp.sporkIdx.DynamicPlasmaSporkID()) {
 		return nil
 	}
 	ms, release := mp.GetFrontierMomentumStore()
@@ -1707,7 +1709,7 @@ func (mp *MomentumPool) pruneExpiredAccountPoolAfterCommit() []accountDeletionBa
 	}
 	curH := view.Height
 	view.Release()
-	if curH <= 1 || curH < earliest || !mp.sporkIdx.IsSporkActiveAt(curH, types.DynamicPlasmaSpork) {
+	if curH <= 1 || curH < earliest || !mp.sporkIdx.IsSporkActiveAt(curH, mp.sporkIdx.DynamicPlasmaSporkID()) {
 		return nil
 	}
 	batches, _ := mp.accountPool.pruneExpiredAtLiveFrontierDeferred(mp.sporkIdx)
